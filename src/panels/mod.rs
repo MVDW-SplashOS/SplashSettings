@@ -1,0 +1,96 @@
+//! The panels, in sidebar order.
+
+pub mod about;
+pub mod appearance;
+pub mod bluetooth;
+pub mod datetime;
+pub mod network;
+pub mod privacy;
+pub mod sound;
+pub mod updates;
+
+use crate::gui::Config;
+use std::any::Any;
+use std::rc::Rc;
+
+/// The panel shown first.
+pub const DEFAULT: &str = "network";
+
+pub struct Panel {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub page: adw::NavigationPage,
+    /// re-read the system (when the panel is shown)
+    pub refresh: Rc<dyn Fn()>,
+    /// the panel's own state (tests downcast it)
+    pub state: Rc<dyn Any>,
+}
+
+impl Panel {
+    pub fn get<T: 'static>(&self) -> Rc<T> {
+        self.state.clone().downcast::<T>().unwrap_or_else(|_| panic!("panel {} is not a {}", self.id, std::any::type_name::<T>()))
+    }
+}
+
+fn panel<T: 'static>(id: &'static str, title: &'static str, icon: &'static str, page: adw::NavigationPage, state: Rc<T>, refresh: impl Fn(&T) + 'static) -> Panel {
+    let s = state.clone();
+    Panel { id, title, icon, page, refresh: Rc::new(move || refresh(&s)), state }
+}
+
+pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
+    let net = network::Network::new(cfg, window);
+    let bt = bluetooth::Bluetooth::new(cfg);
+    let snd = sound::Sound::new(cfg);
+    let look = appearance::Appearance::new(cfg);
+    let time = datetime::DateTime::new(cfg);
+    let up = updates::Updates::new(cfg, window);
+    let privacy = privacy::Privacy::new(cfg);
+    let about = about::About::new(cfg);
+    vec![
+        panel("network", "Wi-Fi & Network", "network-wireless-symbolic", net.page.clone(), net, network::Network::refresh),
+        panel("bluetooth", "Bluetooth", "bluetooth-active-symbolic", bt.page.clone(), bt, bluetooth::Bluetooth::refresh),
+        panel("sound", "Sound", "audio-volume-high-symbolic", snd.page.clone(), snd, sound::Sound::refresh),
+        panel("appearance", "Appearance", "applications-graphics-symbolic", look.page.clone(), look, appearance::Appearance::refresh),
+        panel("datetime", "Date & Time", "preferences-system-time-symbolic", time.page.clone(), time, datetime::DateTime::refresh),
+        panel("updates", "System Update", "software-update-available-symbolic", up.page.clone(), up, updates::Updates::refresh),
+        panel("privacy", "Privacy", "preferences-system-privacy-symbolic", privacy.page.clone(), privacy, privacy::Privacy::refresh),
+        panel("about", "About", "help-about-symbolic", about.page.clone(), about, about::About::refresh),
+    ]
+}
+
+/// Fields of one line of `nmcli -t` output (`:` separated, `\:` and `\\`
+/// escaped).
+pub fn terse(line: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => fields.last_mut().expect("one field").push(chars.next().unwrap_or('\\')),
+            ':' => fields.push(String::new()),
+            c => fields.last_mut().expect("one field").push(c),
+        }
+    }
+    fields
+}
+
+/// Remove every row a preferences group got from `rows`.
+pub fn clear(group: &adw::PreferencesGroup, rows: &std::cell::RefCell<Vec<adw::ActionRow>>) {
+    use adw::prelude::*;
+    for r in rows.borrow_mut().drain(..) {
+        group.remove(&r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terse_fields() {
+        assert_eq!(terse("*:My\\:Net:80:WPA2"), ["*", "My:Net", "80", "WPA2"]);
+        assert_eq!(terse("a\\\\b:"), ["a\\b", ""]);
+        assert_eq!(terse("trailing\\"), ["trailing\\"]);
+        assert_eq!(terse(""), [""]);
+    }
+}

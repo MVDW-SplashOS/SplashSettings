@@ -1,0 +1,9 @@
+//! SplashOS Settings (see README.md).
+
+pub mod helper;
+pub mod osrelease;
+pub mod sys;
+pub mod units;
+pub mod update;
+pub mod gui;
+pub mod panels;

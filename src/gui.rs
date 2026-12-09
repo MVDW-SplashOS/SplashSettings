@@ -1,0 +1,246 @@
+//! splash-settings - the window: a sidebar of panels (libadwaita
+//! NavigationSplitView), each panel a preferences page.
+//!
+//! Everything a panel asks of the system goes through [`Config`]: quick
+//! queries through `sys` (a [`Sys`]), slow commands (connecting to Wi-Fi,
+//! the root helper, ...) through `spawn`, which runs them off the main
+//! thread. Tests replace both.
+
+use crate::panels::{self, Panel};
+use crate::sys::{Out, RealSys, Sys};
+use adw::prelude::*;
+use gtk::{gio, glib};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+pub const APP_ID: &str = "com.splashos.Settings";
+
+/// Runs a command line off the main thread, then calls back on it.
+pub type Spawn = Rc<dyn Fn(Vec<String>, Box<dyn FnOnce(Out)>)>;
+
+pub struct Config {
+    pub sys: Rc<dyn Sys>,
+    pub spawn: Spawn,
+    /// the update helper, as root (pkexec splash-update)
+    pub helper: Vec<String>,
+    /// the download tool (curl compatible: -fL -C - -o FILE URL)
+    pub curl: String,
+    /// restart command
+    pub reboot: Vec<String>,
+    /// where downloads go before they are handed to the helper
+    pub cache: PathBuf,
+}
+
+/// The real spawner: a worker thread runs the command, the main loop gets
+/// the result.
+pub fn real_spawn() -> Spawn {
+    Rc::new(|argv: Vec<String>, done: Box<dyn FnOnce(Out)>| {
+        glib::spawn_future_local(async move {
+            let out = gio::spawn_blocking(move || {
+                let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+                RealSys::default().run(&argv[0], &args)
+            })
+            .await
+            .unwrap_or_else(|_| Out::fail("the command crashed"));
+            done(out);
+        });
+    })
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.split_whitespace().map(String::from).collect()
+}
+
+impl Config {
+    /// The session's configuration; development overrides come from the
+    /// environment (see the README).
+    pub fn from_env(sys: Rc<dyn Sys>, spawn: Spawn) -> Config {
+        let helper = words(&sys.env("SPLASH_SETTINGS_HELPER").unwrap_or_else(|| "pkexec /usr/bin/splash-update".into()));
+        let curl = sys.env("SPLASH_SETTINGS_CURL").unwrap_or_else(|| "curl".into());
+        let reboot = words(&sys.env("SPLASH_SETTINGS_REBOOT").unwrap_or_else(|| "systemctl reboot".into()));
+        let cache = sys
+            .env("XDG_CACHE_HOME")
+            .filter(|c| !c.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
+            .join("splashos-updates");
+        Config { sys, spawn, helper, curl, reboot, cache }
+    }
+
+    pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {
+        (self.spawn)(argv.iter().map(|s| s.to_string()).collect(), Box::new(done));
+    }
+
+    /// The root helper with `args`.
+    pub fn helper(&self, args: &[&str], done: impl FnOnce(Out) + 'static) {
+        let mut argv: Vec<&str> = self.helper.iter().map(String::as_str).collect();
+        argv.extend_from_slice(args);
+        self.spawn(&argv, done);
+    }
+}
+
+pub struct Window {
+    pub window: adw::ApplicationWindow,
+    pub split: adw::NavigationSplitView,
+    pub sidebar: gtk::ListBox,
+    pub panels: Vec<Panel>,
+}
+
+impl Window {
+    /// Show panel `id` (as a click on its sidebar row does).
+    pub fn show(&self, id: &str) -> bool {
+        let Some(i) = self.panels.iter().position(|p| p.id == id) else { return false };
+        let row = self.sidebar.row_at_index(i as i32).expect("one row per panel");
+        self.sidebar.select_row(Some(&row));
+        true
+    }
+
+    pub fn panel(&self, id: &str) -> &Panel {
+        self.panels.iter().find(|p| p.id == id).expect("known panel")
+    }
+}
+
+pub fn run(cfg: impl Fn() -> Config + 'static) -> glib::ExitCode {
+    let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_activate(move |app| {
+        if let Some(w) = app.active_window() {
+            w.present();
+            return;
+        }
+        let w = build(app, Rc::new(cfg()));
+        // `splash-settings <panel>` (the quick settings' shortcuts)
+        if let Some(id) = std::env::args().nth(1) {
+            w.show(&id);
+        }
+        w.window.present();
+    });
+    let a = app.clone();
+    glib::unix_signal_add_local(libc::SIGTERM, move || {
+        a.quit();
+        glib::ControlFlow::Break
+    });
+    app.run_with_args::<&str>(&[])
+}
+
+pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
+    let window = adw::ApplicationWindow::builder().application(app).title("Settings").default_width(980).default_height(680).build();
+    let panels = panels::all(&cfg, &window);
+
+    let sidebar = gtk::ListBox::new();
+    sidebar.add_css_class("navigation-sidebar");
+    for p in &panels {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.set_margin_top(6);
+        row.set_margin_bottom(6);
+        row.set_margin_start(6);
+        row.append(&gtk::Image::from_icon_name(p.icon));
+        let label = gtk::Label::new(Some(p.title));
+        label.set_xalign(0.0);
+        row.append(&label);
+        sidebar.append(&row);
+    }
+    let side_view = adw::ToolbarView::new();
+    let side_header = adw::HeaderBar::new();
+    side_header.set_title_widget(Some(&adw::WindowTitle::new("Settings", "")));
+    side_view.add_top_bar(&side_header);
+    let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&sidebar).build();
+    side_view.set_content(Some(&scroller));
+
+    let split = adw::NavigationSplitView::new();
+    split.set_sidebar(Some(&adw::NavigationPage::new(&side_view, "Settings")));
+    split.set_min_sidebar_width(220.0);
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&split));
+    window.set_content(Some(&toasts));
+
+    // narrow windows: sidebar and content become a stack
+    let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(adw::BreakpointConditionLengthType::MaxWidth, 620.0, adw::LengthUnit::Sp));
+    bp.add_setter(&split, "collapsed", Some(&true.to_value()));
+    window.add_breakpoint(bp);
+
+    let w = Rc::new(Window { window, split, sidebar, panels });
+    let weak = Rc::downgrade(&w);
+    w.sidebar.connect_row_selected(move |_, row| {
+        let (Some(w), Some(row)) = (weak.upgrade(), row) else { return };
+        let p = &w.panels[row.index() as usize];
+        w.split.set_content(Some(&p.page));
+        w.split.set_show_content(true);
+        (p.refresh)();
+    });
+    w.show(panels::DEFAULT);
+    // the panels' callbacks only hold weak references: the window keeps
+    // the state alive until it is destroyed
+    let keep = RefCell::new(Some(w.clone()));
+    w.window.connect_destroy(move |_| drop(keep.take()));
+    w
+}
+
+/// A preferences page in a navigation page with a header bar: what every
+/// panel shows.
+pub fn page(title: &str, content: &adw::PreferencesPage, top: Option<&gtk::Widget>) -> adw::NavigationPage {
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    if let Some(t) = top {
+        view.add_top_bar(t);
+    }
+    view.set_content(Some(content));
+    adw::NavigationPage::new(&view, title)
+}
+
+pub fn group(title: &str, description: &str) -> adw::PreferencesGroup {
+    let g = adw::PreferencesGroup::builder().title(title).build();
+    if !description.is_empty() {
+        g.set_description(Some(description));
+    }
+    g
+}
+
+/// A row showing `value` on its right (about pages).
+pub fn info_row(title: &str, value: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::builder().title(title).subtitle(value).subtitle_selectable(true).build();
+    row.add_css_class("property");
+    row
+}
+
+pub fn button(label: &str, style: &str) -> gtk::Button {
+    let b = gtk::Button::with_label(label);
+    b.set_valign(gtk::Align::Center);
+    if !style.is_empty() {
+        b.add_css_class(style);
+    }
+    b
+}
+
+/// The toast overlay of the window, for one-line feedback.
+pub fn toast(widget: &impl IsA<gtk::Widget>, text: &str) {
+    if let Some(o) = widget.ancestor(adw::ToastOverlay::static_type()).and_downcast::<adw::ToastOverlay>() {
+        o.add_toast(adw::Toast::new(&glib::markup_escape_text(text)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::FakeSys;
+
+    #[test]
+    fn config_from_env() {
+        let f = Rc::new(FakeSys::new());
+        let c = Config::from_env(f.clone(), real_spawn());
+        assert_eq!(c.helper, ["pkexec", "/usr/bin/splash-update"]);
+        assert_eq!((c.curl.as_str(), c.reboot.clone()), ("curl", vec!["systemctl".to_string(), "reboot".to_string()]));
+        assert_eq!(c.cache, PathBuf::from("/tmp/.cache/splashos-updates"));
+        f.set_env("HOME", "/home/u");
+        assert_eq!(Config::from_env(f.clone(), real_spawn()).cache, PathBuf::from("/home/u/.cache/splashos-updates"));
+        f.set_env("XDG_CACHE_HOME", "/c");
+        f.set_env("SPLASH_SETTINGS_HELPER", "sudo -n ./splash-update");
+        f.set_env("SPLASH_SETTINGS_CURL", "./fake-curl");
+        f.set_env("SPLASH_SETTINGS_REBOOT", "echo reboot");
+        let c = Config::from_env(f, real_spawn());
+        assert_eq!(c.cache, PathBuf::from("/c/splashos-updates"));
+        assert_eq!(c.helper, ["sudo", "-n", "./splash-update"]);
+        assert_eq!(c.curl, "./fake-curl");
+        assert_eq!(c.reboot, ["echo", "reboot"]);
+    }
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=Network, sound, appearance, system updates and more
+Exec=splash-settings
+Icon=preferences-system
+Terminal=false
+Categories=GTK;Settings;DesktopSettings;
+Keywords=wifi;network;bluetooth;sound;volume;dark;accent;time;timezone;update;upgrade;privacy;about;
+StartupNotify=true

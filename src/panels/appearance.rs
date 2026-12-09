@@ -1,0 +1,138 @@
+//! Appearance: light/dark style and the accent color, the GNOME desktop
+//! interface keys libadwaita apps (and SplashShell) follow.
+
+use crate::gui::{self, Config};
+use adw::prelude::*;
+use std::rc::{Rc, Weak};
+
+const SCHEMA: &str = "org.gnome.desktop.interface";
+pub const ACCENTS: [(&str, &str); 9] = [
+    ("blue", "#3584e4"),
+    ("teal", "#2190a4"),
+    ("green", "#3a944a"),
+    ("yellow", "#c88800"),
+    ("orange", "#ed5b00"),
+    ("red", "#e62d42"),
+    ("pink", "#d56199"),
+    ("purple", "#9141ac"),
+    ("slate", "#6f8396"),
+];
+
+/// `gsettings get` prints 'value'
+pub fn unquote(s: &str) -> String {
+    s.trim().trim_matches('\'').to_string()
+}
+
+pub struct Appearance {
+    cfg: Rc<Config>,
+    me: Weak<Appearance>,
+    pub page: adw::NavigationPage,
+    pub light: gtk::ToggleButton,
+    pub dark: gtk::ToggleButton,
+    pub accent_group: adw::PreferencesGroup,
+    pub accents: Vec<gtk::ToggleButton>,
+    syncing: std::cell::Cell<bool>,
+}
+
+fn style_button(label: &str, dark: bool) -> gtk::ToggleButton {
+    let preview = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    preview.set_size_request(160, 100);
+    preview.add_css_class(if dark { "style-preview-dark" } else { "style-preview-light" });
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    column.append(&preview);
+    column.append(&gtk::Label::new(Some(label)));
+    let b = gtk::ToggleButton::builder().child(&column).build();
+    b.add_css_class("flat");
+    b
+}
+
+const CSS: &str = "
+.style-preview-light { background: #fafafb; border-radius: 10px; border: 1px solid alpha(black, 0.15); }
+.style-preview-dark { background: #222226; border-radius: 10px; border: 1px solid alpha(white, 0.1); }
+.accent-swatch { min-width: 30px; min-height: 30px; padding: 0; border-radius: 999px; }
+.accent-swatch:checked { outline: 3px solid alpha(currentColor, 0.6); outline-offset: 2px; }
+";
+
+impl Appearance {
+    pub fn new(cfg: &Rc<Config>) -> Rc<Appearance> {
+        let content = adw::PreferencesPage::new();
+        let style = gui::group("Style", "");
+        let light = style_button("Default", false);
+        let dark = style_button("Dark", true);
+        dark.set_group(Some(&light));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+        row.set_halign(gtk::Align::Center);
+        row.append(&light);
+        row.append(&dark);
+        style.add(&row);
+        let accent_group = gui::group("Accent Color", "");
+        let swatches = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        swatches.set_halign(gtk::Align::Center);
+        let mut css = String::from(CSS);
+        let mut accents: Vec<gtk::ToggleButton> = Vec::new();
+        for (name, color) in ACCENTS {
+            let b = gtk::ToggleButton::new();
+            b.add_css_class("accent-swatch");
+            b.add_css_class(&format!("accent-{name}"));
+            b.set_tooltip_text(Some(&format!("{}{}", name[..1].to_uppercase(), &name[1..])));
+            if let Some(first) = accents.first() {
+                b.set_group(Some(first));
+            }
+            css += &format!(".accent-{name} {{ background: {color}; }}\n");
+            swatches.append(&b);
+            accents.push(b);
+        }
+        accent_group.add(&swatches);
+        content.add(&style);
+        content.add(&accent_group);
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(&css);
+        if let Some(d) = gtk::gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(&d, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        let page = gui::page("Appearance", &content, None);
+        let a = Rc::new_cyclic(|me| Appearance { cfg: cfg.clone(), me: me.clone(), page, light, dark, accent_group, accents, syncing: Default::default() });
+        for (b, value) in [(&a.light, "default"), (&a.dark, "prefer-dark")] {
+            let me = a.me.clone();
+            b.connect_toggled(move |b| {
+                let Some(a) = me.upgrade() else { return };
+                if b.is_active() && !a.syncing.get() {
+                    a.cfg.sys.run("gsettings", &["set", SCHEMA, "color-scheme", value]);
+                }
+            });
+        }
+        for (b, (name, _)) in a.accents.iter().zip(ACCENTS) {
+            let me = a.me.clone();
+            b.connect_toggled(move |b| {
+                let Some(a) = me.upgrade() else { return };
+                if b.is_active() && !a.syncing.get() {
+                    a.cfg.sys.run("gsettings", &["set", SCHEMA, "accent-color", name]);
+                }
+            });
+        }
+        a
+    }
+
+    pub fn refresh(&self) {
+        let sys = &self.cfg.sys;
+        self.syncing.set(true);
+        let scheme = unquote(&sys.run("gsettings", &["get", SCHEMA, "color-scheme"]).stdout);
+        if scheme == "prefer-dark" { &self.dark } else { &self.light }.set_active(true);
+        let accent = sys.run("gsettings", &["get", SCHEMA, "accent-color"]);
+        // older desktop schemas have no accent colors
+        self.accent_group.set_visible(accent.ok);
+        let accent = unquote(&accent.stdout);
+        if let Some(i) = ACCENTS.iter().position(|(n, _)| *n == accent) {
+            self.accents[i].set_active(true);
+        }
+        self.syncing.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unquote() {
+        assert_eq!(super::unquote("'prefer-dark'\n"), "prefer-dark");
+    }
+}

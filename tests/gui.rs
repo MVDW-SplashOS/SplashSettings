@@ -1,0 +1,644 @@
+//! The Settings window under Xvfb, driven like a user would: every panel
+//! against a scripted system ([`FakeSys`] for quick queries, a second one
+//! answering the slow commands through the spawner), the updater against a
+//! stand-in helper and a stand-in curl (a shell script that "downloads").
+//!
+//! GTK must own the main thread: `harness = false`, own main(). Needs a
+//! display: `xvfb-run -a cargo test --test gui` (scripts/test.sh).
+
+use adw::prelude::*;
+use gtk::glib;
+use splash_settings::gui::{self, Config, Spawn, Window};
+use splash_settings::panels::{appearance::Appearance, bluetooth::Bluetooth, datetime::DateTime, network::Network, sound::Sound, updates::Phase, updates::Updates, about::About, privacy::Privacy};
+use splash_settings::sys::{FakeSys, Out, Sys};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+const SUM: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new(name: &str) -> Tmp {
+        let p = std::env::temp_dir().join(format!("splash-settings-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Tmp(p)
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+
+    fn script(&self, name: &str, body: &str) -> String {
+        let p = self.0.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// curl stand-in: writes 2000 bytes to -o in two steps; "fail" URLs fail,
+/// "slow" ones take long
+const CURL: &str = r#"out=""; url=""
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; -*) ;; *) url="$1";; esac; shift; done
+case "$url" in *fail*) exit 22;; *slow*) sleep 30;; esac
+head -c 1000 /dev/zero > "$out"; sleep 0.4; head -c 1000 /dev/zero >> "$out"; sleep 0.4"#;
+
+struct World {
+    sys: Rc<FakeSys>,
+    /// answers the slow commands (spawned)
+    slow: Rc<FakeSys>,
+    cfg: Rc<Config>,
+    tmp: Tmp,
+}
+
+fn world(name: &str) -> World {
+    let tmp = Tmp::new(name);
+    let sys = Rc::new(FakeSys::new());
+    let slow = Rc::new(FakeSys::new());
+    let s = slow.clone();
+    let spawn: Spawn = Rc::new(move |argv: Vec<String>, done: Box<dyn FnOnce(Out)>| {
+        let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        let out = s.run(&argv[0], &args);
+        glib::idle_add_local_once(move || done(out));
+    });
+    let curl = tmp.script("curl", CURL);
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache") });
+    World { sys, slow, cfg, tmp }
+}
+
+fn spin(what: &str, cond: impl Fn() -> bool) {
+    let ctx = glib::MainContext::default();
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        while ctx.iteration(false) {}
+        if cond() {
+            return;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn settle() {
+    let ctx = glib::MainContext::default();
+    for _ in 0..5 {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn open(app: &adw::Application, w: &World, panel: &str) -> Rc<Window> {
+    let win = gui::build(app, w.cfg.clone());
+    win.window.present();
+    assert!(win.show(panel));
+    settle();
+    win
+}
+
+fn titles(rows: &[adw::ActionRow]) -> Vec<String> {
+    rows.iter().map(|r| r.title().to_string()).collect()
+}
+
+/// The first button among a row's suffixes with this label.
+fn button_in(w: &impl IsA<gtk::Widget>, label: &str) -> gtk::Button {
+    fn find(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+        if let Ok(b) = w.clone().downcast::<gtk::Button>() {
+            if b.label().as_deref() == Some(label) {
+                return Some(b);
+            }
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(b) = find(&x, label) {
+                return Some(b);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+    find(w.upcast_ref(), label).unwrap_or_else(|| panic!("no button {label}"))
+}
+
+// ---------------------------------------------------------------------------
+
+fn network(app: &adw::Application) {
+    let w = world("network");
+    w.sys.on("nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device", Out::ok("enp1s0:ethernet:connected:Wired 1\nenp2s0:ethernet:unavailable:\nenp3s0:ethernet:connecting-ip-config:\nwlan0:wifi:connected:Home\nlo:loopback:unmanaged:\n"));
+    w.sys.on("nmcli -t -f WIFI general", Out::ok("enabled\n"));
+    w.sys.on("nmcli -t -f NAME,TYPE connection show", Out::ok("Home:802-11-wireless\nWork:802-11-wireless\nWired 1:802-3-ethernet\n"));
+    w.sys.on("nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list", Out::ok("*:Home:80:WPA2\n:Work:60:WPA2\n:Cafe:30:\n:Neighbour:50:WPA2\n"));
+    let win = open(app, &w, "network");
+    let n = win.panel("network").get::<Network>();
+    assert_eq!(titles(&n.wired_rows.borrow()), ["Ethernet (enp1s0)", "Ethernet (enp2s0)", "Ethernet (enp3s0)"]);
+    let subs: Vec<String> = n.wired_rows.borrow().iter().map(|r| r.subtitle().unwrap().to_string()).collect();
+    assert_eq!(subs, ["Connected · Wired 1", "Cable unplugged", "connecting ip config"]);
+    assert_eq!(titles(&n.ap_rows.borrow()), ["Home", "Work", "Neighbour", "Cafe"]);
+    assert!(n.wifi_switch.is_active());
+
+    // saved network: up; open network: connect; disconnect, forget
+    n.ap_rows.borrow()[1].emit_by_name::<()>("activated", &[]);
+    spin("connection up", || w.slow.ran("nmcli connection up id Work"));
+    n.ap_rows.borrow()[3].emit_by_name::<()>("activated", &[]);
+    spin("open connect", || w.slow.ran("nmcli device wifi connect Cafe"));
+    button_in(&n.ap_rows.borrow()[0], "Disconnect").emit_clicked();
+    spin("down", || w.slow.ran("nmcli connection down id Home"));
+    w.slow.once("nmcli connection delete", Out::fail("Error: not allowed"));
+    button_in(&n.ap_rows.borrow()[1], "Forget").emit_clicked();
+    spin("delete", || w.slow.ran("nmcli connection delete id Work"));
+    settle();
+
+    // protected network: the password dialog
+    n.ap_rows.borrow()[2].emit_by_name::<()>("activated", &[]);
+    let (d, entry) = n.dialog.borrow().clone().expect("password dialog");
+    entry.set_text("hunter22");
+    d.emit_by_name::<()>("response", &[&"connect"]);
+    spin("password connect", || w.slow.ran("nmcli device wifi connect Neighbour password hunter22"));
+    assert!(n.dialog.borrow().is_none());
+    n.ap_rows.borrow()[2].emit_by_name::<()>("activated", &[]);
+    let (d, _) = n.dialog.borrow().clone().unwrap();
+    d.emit_by_name::<()>("response", &[&"cancel"]);
+    settle();
+    assert_eq!(w.slow.calls.borrow().iter().filter(|c| c.contains("Neighbour")).count(), 1);
+
+    // rescan, radio off
+    n.rescan.emit_clicked();
+    spin("rescan", || w.slow.ran("nmcli device wifi rescan") && n.rescan.is_sensitive());
+    w.sys.first("nmcli -t -f WIFI general", Out::ok("disabled\n"));
+    n.wifi_switch.set_active(false);
+    assert!(w.sys.ran("nmcli radio wifi off"));
+    assert!(n.ap_rows.borrow().is_empty() && !n.rescan.is_visible());
+
+    // no Wi-Fi hardware; NetworkManager down
+    w.sys.first("nmcli -t -f DEVICE", Out::ok("enp1s0:ethernet:connected:x\n"));
+    (win.panel("network").refresh)();
+    assert!(!n.wifi.is_visible());
+    w.sys.first("nmcli -t -f DEVICE", Out::fail(""));
+    (win.panel("network").refresh)();
+    assert_eq!(n.wifi.description().as_deref(), Some("NetworkManager is not running"));
+    assert!(!n.wired.is_visible());
+    win.window.close();
+}
+
+fn bluetooth(app: &adw::Application) {
+    let w = world("bt");
+    w.sys.on("bluetoothctl --timeout 3 show", Out::ok("Controller 00:11:22:33:44:55 (public)\n\tPowered: yes\n"));
+    w.sys.on("bluetoothctl devices Paired", Out::ok("Device AA:AA:AA:AA:AA:01 Headphones\nDevice AA:AA:AA:AA:AA:02 Mouse\n"));
+    w.sys.on("bluetoothctl devices Connected", Out::ok("Device AA:AA:AA:AA:AA:01 Headphones\n"));
+    w.sys.on("bluetoothctl devices", Out::ok("Device AA:AA:AA:AA:AA:01 Headphones\nDevice AA:AA:AA:AA:AA:02 Mouse\nDevice AA:AA:AA:AA:AA:03 Speaker\n"));
+    let win = open(app, &w, "bluetooth");
+    let b = win.panel("bluetooth").get::<Bluetooth>();
+    assert!(b.power.is_active());
+    assert_eq!(titles(&b.rows.borrow()), ["Headphones", "Mouse"]);
+    assert_eq!(titles(&b.other_rows.borrow()), ["Speaker"]);
+    button_in(&b.rows.borrow()[0], "Disconnect").emit_clicked();
+    spin("disconnect", || w.slow.ran("bluetoothctl disconnect AA:AA:AA:AA:AA:01"));
+    button_in(&b.rows.borrow()[1], "Connect").emit_clicked();
+    spin("connect", || w.slow.ran("bluetoothctl connect AA:AA:AA:AA:AA:02"));
+    // set up: pair, trust, connect in order; a failing step stops
+    button_in(&b.other_rows.borrow()[0], "Set Up").emit_clicked();
+    spin("set up", || w.slow.ran("bluetoothctl connect AA:AA:AA:AA:AA:03"));
+    let calls = w.slow.calls.borrow().clone();
+    let i = calls.iter().position(|c| c == "bluetoothctl pair AA:AA:AA:AA:AA:03").unwrap();
+    assert_eq!(calls[i + 1..i + 3], ["bluetoothctl trust AA:AA:AA:AA:AA:03", "bluetoothctl connect AA:AA:AA:AA:AA:03"]);
+    settle();
+    w.slow.once("bluetoothctl pair", Out::fail("Failed to pair"));
+    button_in(&b.other_rows.borrow()[0], "Set Up").emit_clicked();
+    spin("pair fails", || w.slow.calls.borrow().iter().filter(|c| c.starts_with("bluetoothctl pair")).count() == 2);
+    settle();
+    assert_eq!(w.slow.calls.borrow().iter().filter(|c| c.starts_with("bluetoothctl trust")).count(), 1);
+    // forget (the trash button)
+    let mut c = b.rows.borrow()[1].first_child();
+    let mut trash = None;
+    while let Some(x) = c {
+        let mut stack = vec![x.clone()];
+        while let Some(y) = stack.pop() {
+            if let Ok(btn) = y.clone().downcast::<gtk::Button>() {
+                if btn.icon_name().as_deref() == Some("user-trash-symbolic") {
+                    trash = Some(btn);
+                }
+            }
+            let mut k = y.first_child();
+            while let Some(z) = k {
+                stack.push(z.clone());
+                k = z.next_sibling();
+            }
+        }
+        c = x.next_sibling();
+    }
+    trash.expect("forget button").emit_clicked();
+    spin("remove", || w.slow.ran("bluetoothctl remove AA:AA:AA:AA:AA:02"));
+    // search
+    b.search.emit_clicked();
+    assert_eq!(b.search.label().as_deref(), Some("Searching…"));
+    spin("scan", || b.search.is_sensitive());
+    assert!(w.slow.ran("bluetoothctl --timeout 8 scan on"));
+    // power off, no devices, no adapter
+    w.sys.first("bluetoothctl --timeout 3 show", Out::ok("Controller x\n\tPowered: no\n"));
+    b.power.set_active(false);
+    assert!(w.sys.ran("bluetoothctl power off"));
+    assert!(b.rows.borrow().is_empty() && !b.mine.is_visible());
+    w.sys.first("bluetoothctl --timeout 3 show", Out::ok("Controller x\n\tPowered: yes\n"));
+    w.sys.first("bluetoothctl devices", Out::ok(""));
+    (win.panel("bluetooth").refresh)();
+    assert_eq!(b.others.description().as_deref(), Some("Search to find devices near this computer"));
+    w.sys.first("bluetoothctl --timeout 3 show", Out::fail("No default controller available"));
+    (win.panel("bluetooth").refresh)();
+    assert_eq!(b.status.title(), "No Bluetooth Adapter");
+    assert!(!b.power.is_mapped());
+    // bluetoothd not running: bluetoothctl is not even asked
+    w.sys.first("busctl --system status org.bluez", Out::fail("Failed to get credentials"));
+    let asked = w.sys.calls.borrow().len();
+    (win.panel("bluetooth").refresh)();
+    assert_eq!(b.status.title(), "Bluetooth Is Unavailable");
+    assert_eq!(w.sys.calls.borrow().len(), asked + 1);
+    win.window.close();
+}
+
+fn sound(app: &adw::Application) {
+    let w = world("sound");
+    w.sys.on("pactl -f json list sinks", Out::ok(r#"[{"name": "spk", "description": "Speakers", "mute": false, "volume": {"front-left": {"value_percent": "40%"}}},
+        {"name": "hdmi", "description": "HDMI", "mute": true, "volume": {"front-left": {"value_percent": "90%"}}}]"#));
+    w.sys.on("pactl -f json list sources", Out::ok(r#"[{"name": "mic", "description": "Microphone", "mute": true, "volume": {"mono": {"value_percent": "20%"}}}]"#));
+    w.sys.on("pactl get-default-sink", Out::ok("spk\n"));
+    w.sys.on("pactl get-default-source", Out::ok("mic\n"));
+    let win = open(app, &w, "sound");
+    let s = win.panel("sound").get::<Sound>();
+    assert_eq!(s.output.device.selected(), 0);
+    assert_eq!(s.output.volume.value(), 40.0);
+    assert!(!s.output.mute.is_active());
+    assert!(s.input.mute.is_active() && s.input.volume.value() == 20.0);
+    assert!(w.sys.calls.borrow().iter().all(|c| !c.starts_with("pactl set")), "showing changes nothing");
+    s.output.volume.set_value(55.0);
+    assert!(w.sys.ran("pactl set-sink-volume @DEFAULT_SINK@ 55%"));
+    s.input.mute.set_active(false);
+    assert!(w.sys.ran("pactl set-source-mute @DEFAULT_SOURCE@ 0"));
+    w.sys.first("pactl get-default-sink", Out::ok("hdmi\n"));
+    s.output.device.set_selected(1);
+    assert!(w.sys.ran("pactl set-default-sink hdmi"));
+    settle();
+    assert!(s.output.mute.is_active() && s.output.volume.value() == 90.0);
+    // no input devices; sound server down
+    w.sys.first("pactl -f json list sources", Out::ok("[]"));
+    (win.panel("sound").refresh)();
+    assert_eq!(s.input.group.description().as_deref(), Some("No devices"));
+    assert!(!s.input.volume.is_sensitive());
+    w.sys.first("pactl info", Out::fail(""));
+    (win.panel("sound").refresh)();
+    assert!(s.unavailable.is_visible() && !s.output.group.is_visible());
+    win.window.close();
+}
+
+fn appearance(app: &adw::Application) {
+    let w = world("look");
+    w.sys.on("gsettings get org.gnome.desktop.interface color-scheme", Out::ok("'prefer-dark'\n"));
+    w.sys.on("gsettings get org.gnome.desktop.interface accent-color", Out::ok("'green'\n"));
+    let win = open(app, &w, "appearance");
+    let a = win.panel("appearance").get::<Appearance>();
+    assert!(a.dark.is_active() && !a.light.is_active());
+    assert!(a.accents[2].is_active());
+    assert!(!w.sys.ran("gsettings set"));
+    a.light.set_active(true);
+    assert!(w.sys.ran("gsettings set org.gnome.desktop.interface color-scheme default"));
+    a.dark.set_active(true);
+    assert!(w.sys.ran("gsettings set org.gnome.desktop.interface color-scheme prefer-dark"));
+    a.accents[7].set_active(true);
+    assert!(w.sys.ran("gsettings set org.gnome.desktop.interface accent-color purple"));
+    w.sys.first("gsettings get org.gnome.desktop.interface accent-color", Out::fail("No such key"));
+    (win.panel("appearance").refresh)();
+    assert!(!a.accent_group.is_visible());
+    win.window.close();
+}
+
+fn privacy(app: &adw::Application) {
+    let w = world("privacy");
+    w.sys.on("splash-report status", Out::ok("enabled=yes\nsent=3\nlast_sent=2026-12-09 17:00 UTC\n"));
+    let win = open(app, &w, "privacy");
+    let p = win.panel("privacy").get::<Privacy>();
+    assert!(p.enabled.is_active() && p.enabled.is_sensitive());
+    assert_eq!(p.sent.subtitle().as_deref(), Some("3, the last on 2026-12-09 17:00 UTC"));
+    assert!(!w.slow.ran("pkexec"), "showing the state changes nothing");
+
+    // off: the system agrees
+    w.sys.first("splash-report status", Out::ok("enabled=no\nsent=0\n"));
+    p.enabled.set_active(false);
+    spin("disable", || w.slow.ran("pkexec /usr/bin/splash-report disable"));
+    spin("refreshed", || p.enabled.is_sensitive());
+    assert!(!p.enabled.is_active());
+    assert_eq!(p.sent.subtitle().as_deref(), Some("None"));
+
+    // on, but the password dialog is cancelled: the switch goes back
+    w.slow.once("pkexec /usr/bin/splash-report enable", Out::fail("Not authorized"));
+    p.enabled.set_active(true);
+    spin("refused", || w.slow.ran("pkexec /usr/bin/splash-report enable") && p.enabled.is_sensitive());
+    assert!(!p.enabled.is_active());
+
+    // the preview
+    w.slow.on("splash-report preview", Out::ok("{\"problems\": []}\n"));
+    p.show.emit_clicked();
+    spin("preview", || w.slow.ran("splash-report preview") && p.show.is_sensitive());
+    settle();
+
+    // without SplashReport
+    w.sys.first("splash-report status", Out::fail("splash-report: not found"));
+    (win.panel("privacy").refresh)();
+    assert!(!p.enabled.is_sensitive() && !p.show.is_sensitive());
+    assert_eq!(p.enabled.subtitle().as_deref(), Some("Problem reporting is not installed"));
+    win.window.close();
+}
+
+fn datetime_and_about(app: &adw::Application) {
+    let w = world("time");
+    w.sys.on("timedatectl show", Out::ok("Timezone=Europe/Amsterdam\nNTP=yes\nTimeUSec=Wed 2026-12-09 12:00:00 CET\n"));
+    w.sys.on("timedatectl list-timezones", Out::ok("Europe/Amsterdam\nUTC\n"));
+    w.sys.file("/etc/os-release", "PRETTY_NAME=\"SplashOS 0.0.1 (Kokomi)\"\nVERSION_ID=0.0.1\n");
+    w.sys.file("/proc/sys/kernel/osrelease", "7.1.8\n");
+    w.sys.file("/proc/cpuinfo", "model name\t: Test CPU\nmodel name\t: Test CPU\n");
+    w.sys.file("/proc/meminfo", "MemTotal:       16777216 kB\n");
+    w.sys.file("/proc/cmdline", "root=UUID=r ro");
+    w.sys.on("blkid -U r", Out::ok("/dev/nvme0n1p3\n"));
+    w.sys.on("lsblk -nro PKNAME /dev/nvme0n1p3", Out::ok("nvme0n1\n"));
+    w.sys.on("lsblk -bdno SIZE /dev/nvme0n1", Out::ok("512110190592\n"));
+    w.sys.on("hostnamectl hostname", Out::ok("splash-laptop\n"));
+    let win = open(app, &w, "datetime");
+    let d = win.panel("datetime").get::<DateTime>();
+    assert!(d.ntp.is_active());
+    assert_eq!(d.now.subtitle().as_deref(), Some("Wed 2026-12-09 12:00:00 CET"));
+    assert_eq!(d.zone.selected(), 0);
+    d.ntp.set_active(false);
+    assert!(w.sys.ran("timedatectl set-ntp false"));
+    settle();
+    w.sys.first("timedatectl set-timezone", Out::fail("Access denied"));
+    d.zone.set_selected(1);
+    assert!(w.sys.ran("timedatectl set-timezone UTC"));
+    settle();
+    w.sys.first("timedatectl show", Out::ok("Timezone=Mars/Olympus\nNTP=no\n"));
+    (win.panel("datetime").refresh)();
+    assert_eq!(d.zone.subtitle().as_deref(), Some("Mars/Olympus"));
+
+    assert!(win.show("about"));
+    settle();
+    let a = win.panel("about").get::<About>();
+    assert_eq!(a.name.text(), "splash-laptop");
+    assert_eq!(a.os.subtitle().as_deref(), Some("SplashOS 0.0.1 (Kokomi)"));
+    assert_eq!(a.kernel.subtitle().as_deref(), Some("7.1.8"));
+    assert_eq!(a.cpu.subtitle().as_deref(), Some("Test CPU × 2"));
+    assert_eq!(a.ram.subtitle().as_deref(), Some("16 GiB"));
+    assert_eq!(a.disk.subtitle().as_deref(), Some("477 GiB"));
+    a.name.set_text("  new-name ");
+    a.name.emit_by_name::<()>("apply", &[]);
+    assert!(w.sys.ran("hostnamectl set-hostname new-name"));
+    w.sys.first("hostnamectl", Out::fail(""));
+    w.sys.file("/proc/sys/kernel/hostname", "fallback\n");
+    w.sys.files.borrow_mut().remove("/proc/meminfo");
+    w.sys.file("/proc/cmdline", "root=/dev/sda3");
+    a.name.emit_by_name::<()>("apply", &[]);
+    assert_eq!(a.name.text(), "fallback");
+    assert_eq!(a.ram.subtitle().as_deref(), Some("Unknown"));
+    assert_eq!(a.disk.subtitle().as_deref(), Some("Unknown"));
+    assert!(!win.show("nope"));
+    win.window.close();
+}
+
+/// No update server: an image from a file, queued, restart, cancel.
+fn updates_from_file(app: &adw::Application) {
+    let w = world("upfile");
+    w.sys.file("/etc/os-release", "PRETTY_NAME=\"SplashOS 0.0.1\"\nVERSION_ID=0.0.1\n");
+    w.sys.file("/etc/splashos/update.conf", "server=none\n");
+    w.slow.on("helper status", Out::ok("current=0.0.1\ncurrent_name=SplashOS 0.0.1\n"));
+    let win = open(app, &w, "updates");
+    let u = win.panel("updates").get::<Updates>();
+    spin("no channel", || *u.phase.borrow() == Phase::NoChannel);
+    assert_eq!(u.current.title(), "SplashOS 0.0.1");
+    assert_eq!(u.current.subtitle().as_deref(), Some("Version 0.0.1"));
+    assert!(!u.action.is_visible() && !u.banner.is_revealed());
+
+    w.slow.first("helper status", Out::ok("current=0.0.1\npending=0.0.2\npending_name=SplashOS 0.0.2\n"));
+    u.stage_file(&PathBuf::from("/media/usb/splashos.sqfs"));
+    assert_eq!(*u.phase.borrow(), Phase::Staging);
+    assert!(u.progress.is_visible() && !u.from_file.is_sensitive());
+    spin("queued", || *u.phase.borrow() == Phase::Queued("SplashOS 0.0.2".into()));
+    assert!(w.slow.ran("helper stage /media/usb/splashos.sqfs"));
+    assert_eq!(u.state.title(), "SplashOS 0.0.2 is ready to install");
+    assert_eq!(u.action.label().as_deref(), Some("Restart Now"));
+    u.action.emit_clicked();
+    spin("reboot", || w.slow.ran("reboot now"));
+    w.slow.once("reboot", Out::fail("denied"));
+    u.action.emit_clicked();
+    settle();
+
+    // cancel the queued update
+    w.slow.first("helper status", Out::ok("current=0.0.1\n"));
+    u.cancel.emit_clicked();
+    spin("cancelled", || *u.phase.borrow() == Phase::NoChannel);
+    assert!(w.slow.ran("helper cancel"));
+    // a cancel that fails
+    u.set(Phase::Queued("X".into()));
+    w.slow.once("helper cancel", Out { ok: false, stdout: "ERROR The Splash Boot Manager partition was not found\n".into(), stderr: String::new() });
+    u.cancel.emit_clicked();
+    spin("cancel error", || matches!(*u.phase.borrow(), Phase::Error(_)));
+    assert_eq!(u.state.subtitle().as_deref(), Some("The Splash Boot Manager partition was not found"));
+    // a failed staging (not an administrator)
+    w.slow.once("helper stage", Out::fail("Error executing command as another user: Not authorized"));
+    u.stage_file(&PathBuf::from("/x.sqfs"));
+    spin("not authorized", || *u.phase.borrow() == Phase::Error("Only administrators can install updates".into()));
+    // Try Again = refresh; the file chooser opens
+    u.action.emit_clicked();
+    spin("refreshed", || *u.phase.borrow() == Phase::NoChannel);
+    u.from_file.emit_clicked();
+    settle();
+    win.window.close();
+}
+
+/// Update server: check, download (stand-in curl), stage, queued; the last
+/// result banner.
+fn updates_from_server(app: &adw::Application) {
+    let w = world("upserver");
+    w.sys.file("/etc/splashos/update.conf", "channel=https://updates/stable.json\n");
+    w.sys.file("/etc/os-release", "VERSION_ID=0.0.1\n");
+    let manifest = |v: &str, url: &str| {
+        format!(r#"{{"version": "{v}", "name": "SplashOS {v}", "url": "{url}", "sha256": "{SUM}", "size": 2000, "notes": "Faster boot"}}"#)
+    };
+    let curl = w.cfg.curl.clone();
+    w.slow.on(&format!("{curl} -fsSL --max-time 30 https://updates/stable.json"), Out::ok(&manifest("0.0.2", "https://updates/0.0.2.sqfs")));
+    w.slow.on("helper status", Out::ok("current=0.0.1\nresult=failed\nresult_version=0.0.2\nresult_message=the update is damaged (checksum mismatch)\n"));
+    let win = open(app, &w, "updates");
+    let u = win.panel("updates").get::<Updates>();
+    spin("available", || matches!(*u.phase.borrow(), Phase::Available(_)));
+    assert!(u.banner.is_revealed());
+    assert_eq!(u.banner.title(), "The last update could not be installed: the update is damaged (checksum mismatch)");
+    assert_eq!(u.state.title(), "SplashOS 0.0.2 is available");
+    assert_eq!(u.state.subtitle().as_deref(), Some("Download 0 MiB"));
+    assert!(u.notes.is_visible() && u.notes.text() == "Faster boot");
+
+    // dismiss the banner
+    w.slow.first("helper status", Out::ok("current=0.0.1\nresult=ok\nresult_version=0.0.1\nresult_message=Updated\n"));
+    u.banner.emit_by_name::<()>("button-clicked", &[]);
+    spin("dismissed", || w.slow.ran("helper dismiss") && matches!(*u.phase.borrow(), Phase::Available(_)));
+    assert!(!u.banner.is_revealed());
+    assert_eq!(u.current.subtitle().as_deref(), Some("Version 0.0.1 · updated to 0.0.1"));
+
+    // download (two progress steps), then staged with the checksum
+    w.slow.first("helper status", Out::ok("current=0.0.1\npending=0.0.2\npending_name=SplashOS 0.0.2\n"));
+    u.action.emit_clicked();
+    assert!(matches!(*u.phase.borrow(), Phase::Downloading(_)));
+    assert!(u.cancel.is_visible() && !u.action.is_visible());
+    spin("progress", || u.progress.fraction() >= 0.5);
+    spin("queued", || matches!(*u.phase.borrow(), Phase::Queued(_)));
+    let file = w.tmp.path("cache/splashos-0.0.2.sqfs");
+    assert!(w.slow.ran(&format!("helper stage --sha256 {SUM} --move {}", file.display())));
+    assert!(file.is_file() && !w.tmp.path("cache/splashos-0.0.2.sqfs.part").exists());
+
+    // already downloaded: staged straight away
+    w.slow.first("helper status", Out::ok("current=0.0.1\n"));
+    (win.panel("updates").refresh)();
+    spin("available again", || matches!(*u.phase.borrow(), Phase::Available(_)));
+    let staged = w.slow.calls.borrow().iter().filter(|c| c.starts_with("helper stage")).count();
+    u.action.emit_clicked();
+    spin("staged again", || w.slow.calls.borrow().iter().filter(|c| c.starts_with("helper stage")).count() == staged + 1);
+    spin("settled", || !matches!(*u.phase.borrow(), Phase::Staging));
+    std::fs::remove_file(&file).unwrap();
+
+    // a patch for the running image: only the patch is downloaded
+    w.slow.first("helper status", Out::ok("current=0.0.1\n"));
+    let with_patch = format!(
+        r#"{{"version": "0.0.6", "url": "0.0.6/splashos.sqfs", "sha256": "{SUM}", "size": 3221225472,
+            "patches": [{{"from": "0.0.0", "url": "0.0.6/from-0.0.0.patch", "sha256": "{SUM}", "size": 1}},
+                        {{"from": "0.0.1", "url": "0.0.6/from-0.0.1.patch", "sha256": "{SUM}", "size": 2000}}]}}"#
+    );
+    w.slow.first(&format!("{curl} -fsSL"), Out::ok(&with_patch));
+    w.slow.first("helper status", Out::ok("current=0.0.1\n"));
+    (win.panel("updates").refresh)();
+    spin("0.0.6", || matches!(&*u.phase.borrow(), Phase::Available(m) if m.version == "0.0.6"));
+    assert_eq!(u.state.subtitle().as_deref(), Some("Download 0 MiB instead of 3 GiB"));
+    w.slow.first("helper status", Out::ok("current=0.0.1\npending=0.0.6\npending_name=SplashOS 0.0.6\n"));
+    u.action.emit_clicked();
+    spin("patch queued", || matches!(*u.phase.borrow(), Phase::Queued(_)));
+    let patch = w.tmp.path("cache/splashos-0.0.6.patch");
+    assert!(w.slow.ran(&format!("helper stage --sha256 {SUM} --move {}", patch.display())));
+    std::fs::remove_file(&patch).unwrap();
+    w.slow.first("helper status", Out::ok("current=0.0.1\n"));
+
+    // cancel a download
+    w.slow.first(&format!("{curl} -fsSL"), Out::ok(&manifest("0.0.3", "https://updates/slow.sqfs")));
+    u.check();
+    spin("0.0.3", || matches!(&*u.phase.borrow(), Phase::Available(m) if m.version == "0.0.3"));
+    u.action.emit_clicked();
+    spin("downloading", || matches!(*u.phase.borrow(), Phase::Downloading(_)));
+    u.cancel.emit_clicked();
+    assert!(matches!(*u.phase.borrow(), Phase::Available(_)));
+    settle();
+
+    // a failing download
+    w.slow.first(&format!("{curl} -fsSL"), Out::ok(&manifest("0.0.4", "https://updates/fail.sqfs")));
+    u.check();
+    spin("0.0.4", || matches!(&*u.phase.borrow(), Phase::Available(m) if m.version == "0.0.4"));
+    u.action.emit_clicked();
+    spin("download failed", || matches!(*u.phase.borrow(), Phase::Error(_)));
+    assert!(u.state.subtitle().unwrap().starts_with("The download failed"));
+
+    // up to date, unreachable, garbage
+    w.slow.first(&format!("{curl} -fsSL"), Out::ok(&manifest("0.0.1", "u")));
+    u.check();
+    spin("up to date", || *u.phase.borrow() == Phase::UpToDate);
+    assert_eq!(u.action.label().as_deref(), Some("Check Again"));
+    w.slow.first(&format!("{curl} -fsSL"), Out::fail("Could not resolve host"));
+    u.action.emit_clicked();
+    spin("unreachable", || *u.phase.borrow() == Phase::Error("Could not reach the update server".into()));
+    w.slow.first(&format!("{curl} -fsSL"), Out::ok("<html>"));
+    u.check();
+    spin("garbage", || *u.phase.borrow() == Phase::Error("The update server sent an unreadable answer".into()));
+    // the helper refuses status (no pkexec agent): still the running version
+    w.slow.first("helper status", Out::fail("No authentication agent found"));
+    w.slow.first(&format!("{curl} -fsSL"), Out::ok(&manifest("0.0.1", "u")));
+    (win.panel("updates").refresh)();
+    spin("up to date 2", || *u.phase.borrow() == Phase::UpToDate);
+    // the cache cannot be created
+    std::fs::remove_dir_all(w.tmp.path("cache")).unwrap();
+    std::fs::write(w.tmp.path("cache"), "a file").unwrap();
+    u.set(Phase::Available(splash_settings::update::Manifest::parse(&manifest("0.0.5", "u"), "").unwrap()));
+    u.action.emit_clicked();
+    assert!(matches!(&*u.phase.borrow(), Phase::Error(e) if e.starts_with("Could not create")));
+    // curl missing
+    std::fs::remove_file(w.tmp.path("cache")).unwrap();
+    win.window.close();
+}
+
+fn updates_no_curl(app: &adw::Application) {
+    let mut w = world("nocurl");
+    Rc::get_mut(&mut w.cfg).unwrap().curl = "/nonexistent/curl".into();
+    w.sys.file("/etc/splashos/update.conf", "channel=https://u/s.json\n");
+    w.slow.on("helper status", Out::ok("current=0.0.1\n"));
+    w.slow.on("/nonexistent/curl", Out::ok(&format!(r#"{{"version": "9", "url": "https://u/9.sqfs", "sha256": "{SUM}"}}"#)));
+    let win = open(app, &w, "updates");
+    let u = win.panel("updates").get::<Updates>();
+    spin("available", || matches!(*u.phase.borrow(), Phase::Available(_)));
+    assert_eq!(u.state.subtitle().as_deref(), Some(""));
+    u.action.emit_clicked();
+    assert!(matches!(&*u.phase.borrow(), Phase::Error(e) if e.starts_with("Could not start the download")));
+    win.window.close();
+}
+
+fn configuration() {
+    let sys = Rc::new(FakeSys::new());
+    sys.set_env("SPLASH_SETTINGS_HELPER", "sudo splash-update");
+    let c = Config::from_env(sys, gui::real_spawn());
+    assert_eq!(c.helper, ["sudo", "splash-update"]);
+    // the real spawner runs commands off the main thread
+    let got = Rc::new(std::cell::RefCell::new(None));
+    let g = got.clone();
+    c.spawn(&["sh", "-c", "echo spawned"], move |out| *g.borrow_mut() = Some(out));
+    spin("real spawn", || got.borrow().is_some());
+    assert_eq!(got.borrow().as_ref().unwrap().text(), "spawned");
+    let got2 = got.clone();
+    c.helper(&["status"], move |out| *got2.borrow_mut() = Some(out));
+    *got.borrow_mut() = None;
+    spin("helper spawn", || got.borrow().is_some());
+}
+
+fn main() {
+    // only ever the virtual display: with WAYLAND_DISPLAY set GTK would
+    // open the test windows on the developer's real desktop
+    std::env::remove_var("WAYLAND_DISPLAY");
+    std::env::set_var("GDK_BACKEND", "x11");
+    gtk::init().expect("the GUI tests need a display: run them under xvfb-run -a");
+    adw::init().unwrap();
+    configuration();
+    let app = adw::Application::builder().application_id("com.splashos.SettingsTest").flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
+    let failed = Rc::new(std::cell::Cell::new(true));
+    let f = failed.clone();
+    app.connect_activate(move |app| {
+        let hold = app.hold();
+        type Scenario = fn(&adw::Application);
+        let scenarios: [(&str, Scenario); 9] = [
+            ("network", network),
+            ("bluetooth", bluetooth),
+            ("sound", sound),
+            ("appearance", appearance),
+            ("date & time, about", datetime_and_about),
+            ("updates from a file", updates_from_file),
+            ("updates from the server", updates_from_server),
+            ("updates without curl", updates_no_curl),
+            ("privacy", privacy),
+        ];
+        for (name, s) in scenarios {
+            eprintln!("gui: {name}");
+            s(app);
+        }
+        f.set(false);
+        drop(hold);
+        app.quit();
+    });
+    app.run_with_args::<&str>(&[]);
+    assert!(!failed.get(), "a scenario did not finish");
+    eprintln!("gui: all scenarios passed");
+}
