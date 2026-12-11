@@ -47,8 +47,8 @@ fn style_button(label: &str, dark: bool) -> gtk::ToggleButton {
 }
 
 const CSS: &str = "
-.style-preview-light { background: #fafafb; border-radius: 10px; border: 1px solid alpha(black, 0.15); }
-.style-preview-dark { background: #222226; border-radius: 10px; border: 1px solid alpha(white, 0.1); }
+.style-preview-light { background: #f5f7fb; border-radius: 18px; border: 1px solid alpha(#0d1424, 0.15); }
+.style-preview-dark { background: #111a2e; border-radius: 18px; border: 1px solid alpha(white, 0.1); }
 .accent-swatch { min-width: 30px; min-height: 30px; padding: 0; border-radius: 999px; }
 .accent-swatch:checked { outline: 3px solid alpha(currentColor, 0.6); outline-offset: 2px; }
 ";
