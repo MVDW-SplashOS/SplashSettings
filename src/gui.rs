@@ -164,7 +164,11 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
     w.sidebar.connect_row_selected(move |_, row| {
         let (Some(w), Some(row)) = (weak.upgrade(), row) else { return };
         let p = &w.panels[row.index() as usize];
-        w.split.set_content(Some(&p.page));
+        // row-selected also fires for the row that is already selected, and
+        // libadwaita warns when the shown page is set again
+        if w.split.content().as_ref() != Some(&p.page) {
+            w.split.set_content(Some(&p.page));
+        }
         w.split.set_show_content(true);
         (p.refresh)();
     });
