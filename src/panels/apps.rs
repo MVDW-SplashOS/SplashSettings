@@ -159,6 +159,11 @@ impl AppPanel {
                 r.connect_apply(move |r| change(Value::String(r.text().to_string())));
                 Row::Text(r)
             }
+            Kind::Password => {
+                let r = adw::PasswordEntryRow::builder().show_apply_button(true).build();
+                r.connect_apply(move |r| change(Value::String(r.text().to_string())));
+                Row::Text(r.upcast())
+            }
             Kind::Number { min, max, step, digits } => {
                 let r = adw::SpinRow::with_range(*min, *max, *step);
                 r.set_digits(*digits);

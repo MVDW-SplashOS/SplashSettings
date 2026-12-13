@@ -36,6 +36,9 @@ pub enum Kind {
     Switch,
     Choice(Vec<Choice>),
     Text,
+    /// text shown as dots; it has no default, and the values file is only
+    /// readable by the user
+    Password,
     Number { min: f64, max: f64, step: f64, digits: u32 },
     /// a button: activates `action` of the app over D-Bus
     Action { action: String, target: Option<String>, button: String, confirm: Option<String>, destructive: bool },
@@ -196,6 +199,7 @@ impl Setting {
         let (kind, default) = match kind {
             "switch" => (Kind::Switch, Value::Bool(given.and_then(Value::as_bool).unwrap_or(false))),
             "text" => (Kind::Text, Value::String(given.and_then(Value::as_str).unwrap_or("").to_string())),
+            "password" => (Kind::Password, Value::String(String::new())),
             "choice" => {
                 let mut choices: Vec<Choice> = Vec::new();
                 for c in s.get("choices").and_then(Value::as_array).ok_or("\"choices\" is missing")?.iter().take(MAX_CHOICES) {
@@ -242,7 +246,7 @@ impl Setting {
     /// Does `v` fit this setting?
     pub fn accepts(&self, v: &Value) -> bool {
         match (&self.kind, v) {
-            (Kind::Switch, Value::Bool(_)) | (Kind::Text, Value::String(_)) => true,
+            (Kind::Switch, Value::Bool(_)) | (Kind::Text | Kind::Password, Value::String(_)) => true,
             (Kind::Choice(cs), Value::String(s)) => cs.iter().any(|c| &c.value == s),
             (Kind::Number { min, max, .. }, Value::Number(n)) => n.as_f64().is_some_and(|n| (*min..=*max).contains(&n)),
             _ => false,
@@ -288,7 +292,9 @@ pub fn write_value(path: &Path, key: &str, value: Value) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let text = serde_json::to_string_pretty(&Value::Object(values)).map_err(|e| e.to_string())?;
-    glib::file_set_contents(path, format!("{text}\n").as_bytes()).map_err(|e| e.to_string())
+    // only the user reads it: it may hold passwords
+    glib::file_set_contents_full(path, format!("{text}\n").as_bytes(), glib::FileSetContentsFlags::CONSISTENT, 0o600)
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +468,11 @@ mod tests {
             g.settings[4].kind,
             Kind::Action { action: "refresh".into(), target: None, button: "Refresh".into(), confirm: None, destructive: false }
         );
+        // a password: no default, kept as text
+        let pw = Declaration::parse(r#"{"api": 1, "groups": [{"title": "T", "settings": [{"key": "pw", "type": "password", "title": "Password", "default": "leak"}]}]}"#, &en()).unwrap();
+        let p = &pw.groups[0].settings[0];
+        assert_eq!((&p.kind, &p.default), (&Kind::Password, &json!("")));
+        assert!(p.accepts(&json!("x")) && !p.accepts(&json!(1)));
         // translated
         let nl = Declaration::parse(TRAM, &["nl_NL".into(), "nl".into(), "C".into()]).unwrap();
         assert_eq!(nl.groups[0].title, "Vertrek");
@@ -525,6 +536,8 @@ mod tests {
         let path = dir.join("splashos/settings/com.example.Tram.json");
         assert!(read_values(&path).is_empty());
         write_value(&path, "line", json!("12")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         write_value(&path, "walk", json!(3)).unwrap();
         assert_eq!(Value::Object(read_values(&path)), json!({"line": "12", "walk": 3}));
         std::fs::write(&path, "{broken").unwrap();
