@@ -9,6 +9,7 @@
 use adw::prelude::*;
 use gtk::glib;
 use splash_settings::gui::{self, Config, Spawn, Window};
+use splash_settings::panels::apps::{AppPanel, Row};
 use splash_settings::panels::{appearance::Appearance, bluetooth::Bluetooth, datetime::DateTime, network::Network, sound::Sound, updates::Phase, updates::Updates, about::About, privacy::Privacy};
 use splash_settings::sys::{FakeSys, Out, Sys};
 use std::os::unix::fs::PermissionsExt;
@@ -59,6 +60,8 @@ struct World {
     slow: Rc<FakeSys>,
     cfg: Rc<Config>,
     tmp: Tmp,
+    /// actions of other apps that were run: "bus path action target"
+    actions: Rc<std::cell::RefCell<Vec<String>>>,
 }
 
 fn world(name: &str) -> World {
@@ -72,8 +75,17 @@ fn world(name: &str) -> World {
         glib::idle_add_local_once(move || done(out));
     });
     let curl = tmp.script("curl", CURL);
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache") });
-    World { sys, slow, cfg, tmp }
+    // apps (and their settings) only from the test's own folders
+    sys.set_env("HOME", &tmp.path("home").to_string_lossy());
+    sys.set_env("XDG_DATA_DIRS", &tmp.path("share").to_string_lossy());
+    let actions: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
+    let a = actions.clone();
+    let activate: splash_settings::panels::apps::Activate = Rc::new(move |app, action, target, done| {
+        a.borrow_mut().push(format!("{} {} {action} {}", app.bus_name, app.object_path(), target.unwrap_or("-")));
+        done(if action == "fail" { Err("no such action".into()) } else { Ok(()) });
+    });
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate });
+    World { sys, slow, cfg, tmp, actions }
 }
 
 fn spin(what: &str, cond: impl Fn() -> bool) {
@@ -605,6 +617,92 @@ fn configuration() {
     spin("helper spawn", || got.borrow().is_some());
 }
 
+const TRAM: &str = r#"{
+  "api": 1,
+  "changed_action": "settings-changed",
+  "groups": [
+    { "title": "Departures <b>",
+      "settings": [
+        { "key": "line", "type": "choice", "title": "Line", "default": "all",
+          "choices": [ {"value": "all", "title": "All lines"}, {"value": "12"}, {"value": "3"} ] },
+        { "key": "walk", "type": "number", "title": "Minutes to the stop", "min": 0, "max": 30, "default": 5 },
+        { "key": "notify", "type": "switch", "title": "Warn <me>", "subtitle": "Before the tram leaves", "default": true },
+        { "key": "message", "type": "text", "title": "Message", "default": "Run!", "enabled_when": {"notify": true} },
+        { "type": "action", "title": "Departures now", "action": "refresh", "button": "Refresh" },
+        { "type": "action", "title": "Forget", "action": "fail", "confirm": "Sure?", "style": "destructive" }
+      ] }
+  ]
+}"#;
+
+fn app_settings(app: &adw::Application) {
+    let w = world("apps");
+    let write = |rel: &str, body: &str| {
+        let p = w.tmp.path(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    write("share/applications/com.example.Tram.desktop", "[Desktop Entry]\nType=Application\nName=Tram\nIcon=com.example.Tram\nExec=tram\n");
+    write("share/splashos/settings/com.example.Tram.json", TRAM);
+    write("share/applications/org.x.Plain.desktop", "[Desktop Entry]\nType=Application\nName=Plain\nExec=plain\n");
+    let values = w.tmp.path("home/.config/splashos/settings/com.example.Tram.json");
+    let read = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&values).unwrap_or("{}".into())).unwrap();
+
+    let win = open(app, &w, "app/com.example.Tram");
+    assert_eq!(win.panels.iter().filter(|p| p.id.starts_with("app/")).count(), 1, "only apps that declare settings");
+    let panel = win.panel("app/com.example.Tram");
+    assert_eq!(panel.title, "Tram");
+    let p = panel.get::<AppPanel>();
+    let rows = p.rows.borrow();
+    assert_eq!(rows.len(), 6);
+    let (Row::Choice(line, _), Row::Number(walk), Row::Switch(notify), Row::Text(message), Row::Action(_, refresh), Row::Action(_, forget)) =
+        (&rows[0].1, &rows[1].1, &rows[2].1, &rows[3].1, &rows[4].1, &rows[5].1)
+    else {
+        panic!("rows of the wrong kind")
+    };
+    // the defaults, and texts that are not markup
+    assert_eq!((line.selected(), walk.value(), notify.is_active(), message.text().as_str()), (0, 5.0, true, "Run!"));
+    assert_eq!((notify.title().as_str(), notify.uses_markup()), ("Warn <me>", false));
+    assert!(message.is_sensitive());
+    assert!(!values.exists(), "showing writes nothing");
+
+    // changes go to the app's file
+    notify.set_active(false);
+    assert_eq!(read(), serde_json::json!({"notify": false}));
+    assert!(!message.is_sensitive(), "enabled_when");
+    line.set_selected(1);
+    walk.set_value(7.0);
+    notify.set_active(true);
+    message.set_text("Hurry");
+    message.emit_by_name::<()>("apply", &[]);
+    assert_eq!(read(), serde_json::json!({"notify": true, "line": "12", "walk": 7, "message": "Hurry"}));
+    assert_eq!(
+        *w.actions.borrow(),
+        ["notify", "line", "walk", "notify", "message"].map(|k| format!("com.example.Tram /com/example/Tram settings-changed {k}")),
+        "the app hears of every change"
+    );
+    w.actions.borrow_mut().clear();
+
+    // the app changes its file itself: the rows follow
+    std::fs::write(&values, r#"{"line": "3", "walk": 99}"#).unwrap();
+    spin("file change", || line.selected() == 2);
+    assert_eq!((walk.value(), message.text().as_str()), (5.0, "Run!"), "bad values are defaults");
+
+    // actions
+    refresh.emit_clicked();
+    assert_eq!(*w.actions.borrow(), ["com.example.Tram /com/example/Tram refresh -"]);
+    forget.emit_clicked();
+    settle();
+    assert_eq!(w.actions.borrow().len(), 1, "asks first");
+    drop(rows);
+
+    // a broken declaration: one row that says so
+    write("share/splashos/settings/com.example.Tram.json", "{\"api\": 9, \"groups\": []}");
+    (panel.refresh)();
+    assert!(p.rows.borrow().is_empty());
+    win.window.close();
+    settle();
+}
+
 fn main() {
     // only ever the virtual display: with WAYLAND_DISPLAY set GTK would
     // open the test windows on the developer's real desktop
@@ -619,7 +717,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 9] = [
+        let scenarios: [(&str, Scenario); 10] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -629,6 +727,7 @@ fn main() {
             ("updates from the server", updates_from_server),
             ("updates without curl", updates_no_curl),
             ("privacy", privacy),
+            ("settings of apps", app_settings),
         ];
         for (name, s) in scenarios {
             eprintln!("gui: {name}");

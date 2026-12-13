@@ -1,6 +1,7 @@
 //! The panels, in sidebar order.
 
 pub mod about;
+pub mod apps;
 pub mod appearance;
 pub mod bluetooth;
 pub mod datetime;
@@ -17,9 +18,10 @@ use std::rc::Rc;
 pub const DEFAULT: &str = "network";
 
 pub struct Panel {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub icon: &'static str,
+    /// `network`, ...; `app/<desktop id>` for the settings of an app
+    pub id: String,
+    pub title: String,
+    pub icon: gtk::gio::Icon,
     pub page: adw::NavigationPage,
     /// re-read the system (when the panel is shown)
     pub refresh: Rc<dyn Fn()>,
@@ -35,8 +37,11 @@ impl Panel {
 
 fn panel<T: 'static>(id: &'static str, title: &'static str, icon: &'static str, page: adw::NavigationPage, state: Rc<T>, refresh: impl Fn(&T) + 'static) -> Panel {
     let s = state.clone();
-    Panel { id, title, icon, page, refresh: Rc::new(move || refresh(&s)), state }
+    Panel { id: id.into(), title: title.into(), icon: gtk::gio::ThemedIcon::new(icon).into(), page, refresh: Rc::new(move || refresh(&s)), state }
 }
+
+/// The prefix of the panels of apps.
+pub const APP_PREFIX: &str = "app/";
 
 pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let net = network::Network::new(cfg, window);
@@ -47,7 +52,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let up = updates::Updates::new(cfg, window);
     let privacy = privacy::Privacy::new(cfg);
     let about = about::About::new(cfg);
-    vec![
+    let mut all = vec![
         panel("network", "Wi-Fi & Network", "network-wireless-symbolic", net.page.clone(), net, network::Network::refresh),
         panel("bluetooth", "Bluetooth", "bluetooth-active-symbolic", bt.page.clone(), bt, bluetooth::Bluetooth::refresh),
         panel("sound", "Sound", "audio-volume-high-symbolic", snd.page.clone(), snd, sound::Sound::refresh),
@@ -56,7 +61,20 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
         panel("updates", "System Update", "software-update-available-symbolic", up.page.clone(), up, updates::Updates::refresh),
         panel("privacy", "Privacy", "preferences-system-privacy-symbolic", privacy.page.clone(), privacy, privacy::Privacy::refresh),
         panel("about", "About", "help-about-symbolic", about.page.clone(), about, about::About::refresh),
-    ]
+    ];
+    // then the apps, under their own heading
+    for a in apps::all(cfg) {
+        let s = a.clone();
+        all.push(Panel {
+            id: format!("{APP_PREFIX}{}", a.app.id),
+            title: a.app.name.clone(),
+            icon: a.app.gicon(),
+            page: a.page.clone(),
+            refresh: Rc::new(move || s.refresh()),
+            state: a,
+        });
+    }
+    all
 }
 
 /// Fields of one line of `nmcli -t` output (`:` separated, `\:` and `\\`

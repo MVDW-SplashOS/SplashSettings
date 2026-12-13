@@ -30,6 +30,8 @@ pub struct Config {
     pub reboot: Vec<String>,
     /// where downloads go before they are handed to the helper
     pub cache: PathBuf,
+    /// runs an action of another app (its settings' buttons)
+    pub activate: panels::apps::Activate,
 }
 
 /// The real spawner: a worker thread runs the command, the main loop gets
@@ -65,7 +67,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
-        Config { sys, spawn, helper, curl, reboot, cache }
+        Config { sys, spawn, helper, curl, reboot, cache, activate: panels::apps::real_activate() }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {
@@ -101,26 +103,77 @@ impl Window {
     }
 }
 
+/// `splash-settings [panel]`: the quick settings' shortcuts pass a panel,
+/// `app/<app id>` is the settings of an app. With Settings already running
+/// the panel is shown there.
+///
+/// Other apps (Flatpaks too, with `--talk-name=com.splashos.Settings`)
+/// open a panel over D-Bus: the action `show-panel` with the panel's id,
+/// through org.freedesktop.Application.ActivateAction. Settings is D-Bus
+/// activatable for that (data/com.splashos.Settings.service).
 pub fn run(cfg: impl Fn() -> Config + 'static) -> glib::ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let service = args.iter().any(|a| a == "--gapplication-service");
+    let panel = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned();
     let app = adw::Application::builder().application_id(APP_ID).build();
-    app.connect_activate(move |app| {
-        if let Some(w) = app.active_window() {
-            w.present();
-            return;
+
+    // the window, while there is one
+    let current: Rc<RefCell<std::rc::Weak<Window>>> = Rc::default();
+    let cfg = Rc::new(cfg);
+    let window = {
+        let current = current.clone();
+        move |app: &adw::Application| -> Rc<Window> {
+            if let Some(w) = current.borrow().upgrade() {
+                return w;
+            }
+            let w = build(app, Rc::new(cfg()));
+            *current.borrow_mut() = Rc::downgrade(&w);
+            w
         }
-        let w = build(app, Rc::new(cfg()));
-        // `splash-settings <panel>` (the quick settings' shortcuts)
-        if let Some(id) = std::env::args().nth(1) {
-            w.show(&id);
+    };
+    let show_panel = gio::SimpleAction::new("show-panel", Some(glib::VariantTy::STRING));
+    let open = window.clone();
+    show_panel.connect_activate(glib::clone!(#[weak] app, move |_, id| {
+        let w = open(&app);
+        if let Some(id) = id.and_then(|v| v.get::<String>()) {
+            if !w.show(&id) {
+                eprintln!("splash-settings: no panel {id}");
+            }
         }
         w.window.present();
-    });
+    }));
+    app.add_action(&show_panel);
+    app.connect_activate(move |app| window(app).window.present());
+
+    if !service {
+        if let Err(e) = app.register(None::<&gio::Cancellable>) {
+            eprintln!("splash-settings: {e}");
+            return glib::ExitCode::FAILURE;
+        }
+    }
+    match panel {
+        // Settings runs already: show the panel there
+        Some(id) if app.is_remote() => {
+            app.activate_action("show-panel", Some(&id.to_variant()));
+            if let Some(c) = app.dbus_connection() {
+                let _ = c.flush_sync(None::<&gio::Cancellable>);
+            }
+            // without dropping `app`: GApplication warns when a registered
+            // application goes away without having run
+            std::process::exit(0);
+        }
+        Some(id) => {
+            app.connect_startup(move |app| app.activate_action("show-panel", Some(&id.to_variant())));
+        }
+        None => {}
+    }
     let a = app.clone();
     glib::unix_signal_add_local(libc::SIGTERM, move || {
         a.quit();
         glib::ControlFlow::Break
     });
-    app.run_with_args::<&str>(&[])
+    let pass: Vec<&str> = args.iter().take(1).map(String::as_str).chain(service.then_some("--gapplication-service")).collect();
+    app.run_with_args(&pass)
 }
 
 pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
@@ -134,12 +187,31 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
         row.set_margin_top(6);
         row.set_margin_bottom(6);
         row.set_margin_start(6);
-        row.append(&gtk::Image::from_icon_name(p.icon));
-        let label = gtk::Label::new(Some(p.title));
+        row.append(&gtk::Image::from_gicon(&p.icon));
+        let label = gtk::Label::new(Some(&p.title));
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         label.set_xalign(0.0);
         row.append(&label);
         sidebar.append(&row);
     }
+    // the apps' panels come last, under a heading
+    let is_app: Vec<bool> = panels.iter().map(|p| p.id.starts_with(panels::APP_PREFIX)).collect();
+    sidebar.set_header_func(move |row, before| {
+        let i = row.index() as usize;
+        let first_app = is_app.get(i) == Some(&true) && before.is_none_or(|b| is_app.get(b.index() as usize) != Some(&true));
+        if first_app {
+            let heading = gtk::Label::new(Some("Apps"));
+            heading.set_xalign(0.0);
+            heading.add_css_class("heading");
+            heading.add_css_class("dim-label");
+            heading.set_margin_top(18);
+            heading.set_margin_bottom(6);
+            heading.set_margin_start(12);
+            row.set_header(Some(&heading));
+        } else {
+            row.set_header(None::<&gtk::Widget>);
+        }
+    });
     let side_view = adw::ToolbarView::new();
     let side_header = adw::HeaderBar::new();
     side_header.set_title_widget(Some(&adw::WindowTitle::new("Settings", "")));

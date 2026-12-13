@@ -13,6 +13,24 @@ desktop, so it doesn't use GNOME Settings.
 | System Update | the update server, `splash-update` |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
 | About | `hostnamectl`, `/proc` |
+| Apps | the settings other apps declare (below) |
+
+## Settings of apps
+
+An app (a Flatpak too) declares its settings in
+`share/splashos/settings/<app id>.json`. Settings shows a page for it under
+**Apps** and writes the user's choices to `splashos/settings/<app id>.json`
+below the XDG_CONFIG_HOME the app sees: `~/.config` for an app of the system,
+`~/.var/app/<app id>/config` for a Flatpak. Buttons and `changed_action` run
+actions of the app over D-Bus (`org.freedesktop.Application.ActivateAction`).
+The format is in the developer manual (`manual` repo,
+`developer-manual/settings.md`); `src/appsettings.rs` reads it. Change both
+together.
+
+`splash-settings <panel>` opens a panel (`app/<app id>` for an app), also in
+a Settings that is already running. Apps open a panel over D-Bus: the action
+`show-panel` on `com.splashos.Settings`, which is D-Bus activatable
+(`data/com.splashos.Settings.service`).
 
 ## System updates
 
@@ -39,7 +57,7 @@ cargo build --release --offline     # crates are vendored (vendor/)
 ```
 
 It installs `splash-settings` and `splash-update`, plus the files in `data/`:
-- the desktop entry
+- the desktop entry and the D-Bus service file
 - the polkit action for `splash-update`
 - rules that let administrators at the computer update, set the time and
   rename it without a password

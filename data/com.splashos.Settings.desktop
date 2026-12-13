@@ -8,3 +8,4 @@ Terminal=false
 Categories=GTK;Settings;DesktopSettings;
 Keywords=wifi;network;bluetooth;sound;volume;dark;accent;time;timezone;update;upgrade;privacy;about;
 StartupNotify=true
+DBusActivatable=true

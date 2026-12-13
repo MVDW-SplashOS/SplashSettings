@@ -1,5 +1,6 @@
 //! SplashOS Settings (see README.md).
 
+pub mod appsettings;
 pub mod helper;
 pub mod osrelease;
 pub mod sys;
