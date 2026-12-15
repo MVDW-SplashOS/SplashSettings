@@ -24,6 +24,8 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_TEXT: usize = 300;
 const MAX_SETTINGS: usize = 100;
 const MAX_CHOICES: usize = 50;
+/// The most a "lines" value may hold (the values file is capped too).
+pub const MAX_LINES_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
@@ -36,6 +38,9 @@ pub enum Kind {
     Switch,
     Choice(Vec<Choice>),
     Text,
+    /// several lines of text (one string with newlines), edited in a box;
+    /// `monospace` for code-like text such as rules
+    Lines { monospace: bool, placeholder: String },
     /// text shown as dots; it has no default, and the values file is only
     /// readable by the user
     Password,
@@ -199,6 +204,12 @@ impl Setting {
         let (kind, default) = match kind {
             "switch" => (Kind::Switch, Value::Bool(given.and_then(Value::as_bool).unwrap_or(false))),
             "text" => (Kind::Text, Value::String(given.and_then(Value::as_str).unwrap_or("").to_string())),
+            "lines" => {
+                let monospace = s.get("monospace").and_then(Value::as_bool).unwrap_or(false);
+                let placeholder = text(s.get("placeholder"), langs).unwrap_or_default();
+                let default: String = given.and_then(Value::as_str).unwrap_or("").chars().take(MAX_LINES_BYTES / 4).collect();
+                (Kind::Lines { monospace, placeholder }, Value::String(default))
+            }
             "password" => (Kind::Password, Value::String(String::new())),
             "choice" => {
                 let mut choices: Vec<Choice> = Vec::new();
@@ -247,6 +258,7 @@ impl Setting {
     pub fn accepts(&self, v: &Value) -> bool {
         match (&self.kind, v) {
             (Kind::Switch, Value::Bool(_)) | (Kind::Text | Kind::Password, Value::String(_)) => true,
+            (Kind::Lines { .. }, Value::String(s)) => s.len() <= MAX_LINES_BYTES,
             (Kind::Choice(cs), Value::String(s)) => cs.iter().any(|c| &c.value == s),
             (Kind::Number { min, max, .. }, Value::Number(n)) => n.as_f64().is_some_and(|n| (*min..=*max).contains(&n)),
             _ => false,
@@ -451,6 +463,22 @@ mod tests {
           ] }
       ]
     }"#;
+
+    #[test]
+    fn lines() {
+        let d = Declaration::parse(
+            r#"{"api": 1, "groups": [{"title": "T", "settings": [
+                {"key": "rules", "type": "lines", "title": "Rules", "monospace": true, "placeholder": "One per line", "default": "a\nb"}]}]}"#,
+            &en(),
+        )
+        .unwrap();
+        let s = d.setting("rules").unwrap();
+        assert_eq!(s.kind, Kind::Lines { monospace: true, placeholder: "One per line".into() });
+        assert_eq!(s.default, json!("a\nb"));
+        assert!(s.accepts(&json!("x\ny")));
+        assert!(!s.accepts(&json!("x".repeat(MAX_LINES_BYTES + 1))));
+        assert!(!s.accepts(&json!(3)));
+    }
 
     #[test]
     fn parse_tram() {

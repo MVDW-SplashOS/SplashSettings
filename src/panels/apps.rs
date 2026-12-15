@@ -15,6 +15,7 @@ pub enum Row {
     Switch(adw::SwitchRow),
     Choice(adw::ComboRow, Vec<String>),
     Text(adw::EntryRow),
+    Lines(adw::ExpanderRow, gtk::TextView),
     Number(adw::SpinRow),
     Action(adw::ActionRow, gtk::Button),
 }
@@ -25,6 +26,7 @@ impl Row {
             Row::Switch(r) => r.clone().upcast(),
             Row::Choice(r, _) => r.clone().upcast(),
             Row::Text(r) => r.clone().upcast(),
+            Row::Lines(r, _) => r.clone().upcast(),
             Row::Number(r) => r.clone().upcast(),
             Row::Action(r, _) => r.clone().upcast(),
         }
@@ -159,6 +161,7 @@ impl AppPanel {
                 r.connect_apply(move |r| change(Value::String(r.text().to_string())));
                 Row::Text(r)
             }
+            Kind::Lines { monospace, placeholder } => lines_row(*monospace, placeholder, change),
             Kind::Password => {
                 let r = adw::PasswordEntryRow::builder().show_apply_button(true).build();
                 r.connect_apply(move |r| change(Value::String(r.text().to_string())));
@@ -195,6 +198,8 @@ impl AppPanel {
             if !s.subtitle.is_empty() {
                 a.set_subtitle(&s.subtitle);
             }
+        } else if let Ok(e) = w.clone().downcast::<adw::ExpanderRow>() {
+            e.set_subtitle(&s.subtitle);
         } else if !s.subtitle.is_empty() {
             // an entry row has no subtitle
             w.set_tooltip_text(Some(&s.subtitle));
@@ -220,6 +225,14 @@ impl AppPanel {
                     let text = v.as_str().unwrap_or("");
                     if r.text() != text && !r.has_focus() && !r.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
                         r.set_text(text);
+                    }
+                }
+                Row::Lines(_, view) => {
+                    let text = v.as_str().unwrap_or("");
+                    let buffer = view.buffer();
+                    let now = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                    if now != text && !view.has_focus() {
+                        buffer.set_text(text);
                     }
                 }
                 Row::Number(r) => r.set_value(v.as_f64().unwrap_or(0.0)),
@@ -301,4 +314,70 @@ pub fn real_activate() -> Activate {
 /// A panel for every app that declares settings, by name.
 pub fn all(cfg: &Rc<Config>) -> Vec<Rc<AppPanel>> {
     appsettings::discover(&appsettings::Dirs::from_sys(&*cfg.sys)).into_iter().map(|app| AppPanel::new(cfg, app)).collect()
+}
+
+/// A "lines" setting: an expander row with a text box, saved a moment
+/// after the typing stops (and when the box loses focus).
+fn lines_row(monospace: bool, placeholder: &str, change: impl Fn(Value) + 'static) -> Row {
+    let row = adw::ExpanderRow::new();
+    let view = gtk::TextView::builder()
+        .monospace(monospace)
+        .wrap_mode(if monospace { gtk::WrapMode::None } else { gtk::WrapMode::WordChar })
+        .top_margin(8)
+        .bottom_margin(8)
+        .left_margin(10)
+        .right_margin(10)
+        .accepts_tab(false)
+        .build();
+    view.add_css_class("card");
+    let scrolled = gtk::ScrolledWindow::builder().child(&view).min_content_height(180).max_content_height(400).propagate_natural_height(true).build();
+    let hint = gtk::Label::builder().label(placeholder).wrap(true).xalign(0.0).css_classes(["dim-label", "caption"]).visible(!placeholder.is_empty()).build();
+    let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_top(10).margin_bottom(10).margin_start(10).margin_end(10).build();
+    content.append(&scrolled);
+    content.append(&hint);
+    let inner = gtk::ListBoxRow::builder().child(&content).activatable(false).selectable(false).build();
+    row.add_row(&inner);
+
+    let change = std::rc::Rc::new(change);
+    let pending: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>> = Default::default();
+    let save = {
+        let (change, pending) = (change.clone(), pending.clone());
+        move |buffer: &gtk::TextBuffer| {
+            if let Some(id) = pending.borrow_mut().take() {
+                id.remove();
+            }
+            let mut text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string();
+            if text.len() > appsettings::MAX_LINES_BYTES {
+                let mut end = appsettings::MAX_LINES_BYTES;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            change(Value::String(text));
+        }
+    };
+    let save = std::rc::Rc::new(save);
+    let (s, p) = (save.clone(), pending.clone());
+    view.buffer().connect_changed(move |buffer| {
+        if let Some(id) = p.borrow_mut().take() {
+            id.remove();
+        }
+        let (s, b, p2) = (s.clone(), buffer.clone(), p.clone());
+        *p.borrow_mut() = Some(glib::timeout_add_local_once(std::time::Duration::from_millis(800), move || {
+            p2.borrow_mut().take();
+            s(&b);
+        }));
+    });
+    let focus = gtk::EventControllerFocus::new();
+    let (s, p, v) = (save, pending, view.downgrade());
+    focus.connect_leave(move |_| {
+        if p.borrow().is_some() {
+            if let Some(v) = v.upgrade() {
+                s(&v.buffer());
+            }
+        }
+    });
+    view.add_controller(focus);
+    Row::Lines(row, view)
 }
