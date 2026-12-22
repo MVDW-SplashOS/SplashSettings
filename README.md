@@ -42,6 +42,22 @@ a Settings that is already running. Apps open a panel over D-Bus: the action
 `show-panel` on `com.splashos.Settings`, which is D-Bus activatable
 (`data/com.splashos.Settings.service`).
 
+## Accounts
+
+The Accounts page signs in to Google in a window of Surf
+(`surf-browser --sign-in=FILE`). `splash-accounts` hands the YouTube session
+to apps that ask for it over D-Bus (`com.splashos.Accounts`, started when it
+is needed): it asks the user the first time and remembers the answer in
+`~/.local/share/splashos/accounts/permissions.json`, which the switches on the
+page change. Media Player is allowed from the start. Who asks is read from
+the bus and `/proc`, not from what the app says. Programs that anybody can
+replace, and interpreters such as Python, are asked about every time.
+
+This keeps Flatpaks out. A program outside a sandbox runs as the user and can
+read the session's file (mode 0600, not encrypted) without asking. The
+interface is in the developer manual (`manual` repo,
+`developer-manual/accounts.md`) and in `src/accounts.rs`.
+
 ## Devices
 
 The Devices page lists what is in and on the computer and switches it off
@@ -79,8 +95,8 @@ An image or patch can also be installed from a file.
 cargo build --release --offline     # crates are vendored (vendor/)
 ```
 
-It installs `splash-settings`, `splash-update` and `splash-devices`, plus the files in `data/`:
-- the desktop entry and the D-Bus service file
+It installs `splash-settings`, `splash-accounts`, `splash-update` and `splash-devices`, plus the files in `data/`:
+- the desktop entry and the D-Bus service files
 - the polkit actions for `splash-update` and `splash-devices`
 - the udev rule and the service that keep devices off
 - rules that let administrators at the computer update, switch devices,

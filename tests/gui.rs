@@ -7,7 +7,7 @@
 //! display: `xvfb-run -a cargo test --test gui` (scripts/test.sh).
 
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use splash_settings::gui::{self, Config, Spawn, Window};
 use splash_settings::panels::apps::{AppPanel, Row};
 use serde_json::{json, Value};
@@ -749,6 +749,16 @@ fn accounts(app: &adw::Application) {
         let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("accounts.png")).status();
     }
 
+    // who may use it: Media Player, and an app that was allowed
+    assert!(a.apps.is_visible() && a.grants.borrow().len() == 1);
+    let store = splash_settings::accounts::Store(file.parent().unwrap().into());
+    store.set("org.example.App", "An <App>", true).unwrap();
+    (win.panel("accounts").refresh)();
+    let row = a.grants.borrow()[0].1.clone();
+    assert!(row.is_active() && row.title() == "An &lt;App&gt;");
+    row.set_active(false);
+    assert!(!store.grants()[0].allowed);
+
     // out: only after the question
     a.sign_out.emit_clicked();
     settle();
@@ -759,6 +769,96 @@ fn accounts(app: &adw::Application) {
     spin("signed out", || a.sign_in.is_visible());
     assert!(!file.exists());
     win.window.close();
+}
+
+/// An app (gdbus) asks the service on a bus of its own.
+fn accounts_service(_: &adw::Application) {
+    use splash_settings::accounts::{self, Answer, Store};
+    const COOKIES: &str = "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tme";
+    let tmp = Tmp::new("accounts-service");
+    let store = Store(tmp.path("accounts"));
+    std::fs::create_dir_all(&store.0).unwrap();
+    let test_bus = gio::TestDBus::new(gio::TestDBusFlags::NONE);
+    // (it unsets DISPLAY)
+    let display = std::env::var_os("DISPLAY");
+    test_bus.up();
+    if let Some(d) = display {
+        std::env::set_var("DISPLAY", d);
+    }
+    let address = test_bus.bus_address().unwrap();
+    let bus = gio::DBusConnection::for_address_sync(&address, gio::DBusConnectionFlags::AUTHENTICATION_CLIENT | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION, None, gio::Cancellable::NONE).unwrap();
+    bus.set_exit_on_close(false);
+    let asked: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
+    let answer = Rc::new(std::cell::Cell::new(Answer::NotNow));
+    let (a, w) = (asked.clone(), answer.clone());
+    let ask: accounts::Ask = Rc::new(move |who, done| {
+        a.borrow_mut().push(who.key.clone());
+        let w = w.clone();
+        glib::timeout_add_local_once(Duration::from_millis(100), move || done(w.get()));
+    });
+    accounts::serve(&bus, store.clone(), ask, || Box::new(())).unwrap();
+    let name = bus.unique_name().unwrap().to_string();
+    let call = |program: &str, method: &str, args: &[&str]| {
+        let p = std::process::Command::new(program).args(["call", "--address", &address, "--dest", &name, "--object-path", accounts::PATH, "--method"]).arg(format!("{}.{method}", accounts::INTERFACE)).args(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        std::thread::spawn(move || p.wait_with_output().map(|o| String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned()).unwrap())
+    };
+    let wait = |t: std::thread::JoinHandle<String>| {
+        spin("an answer", || t.is_finished());
+        t.join().unwrap()
+    };
+    let get = || wait(call("gdbus", "GetSession", &["youtube"]));
+
+    assert_eq!(wait(call("gdbus", "ListAccounts", &[])).trim(), "(@as [],)");
+    assert!(get().contains("Error.NotSignedIn") && asked.borrow().is_empty());
+    std::fs::write(store.session(), COOKIES).unwrap();
+    assert_eq!(wait(call("gdbus", "ListAccounts", &[])).trim(), "(['youtube'],)");
+    assert!(wait(call("gdbus", "GetSession", &["mail"])).contains("Error.Unknown"));
+    // without asking first it cannot put a session in
+    assert!(wait(call("gdbus", "RenewSession", &["youtube", COOKIES])).contains("Error.Denied") && asked.borrow().is_empty());
+
+    // the question is closed: not now, and asked again
+    assert!(get().contains("Error.Denied"));
+    answer.set(Answer::Allow);
+    // twice at once is one question
+    let (one, two) = (call("gdbus", "GetSession", &["youtube"]), call("gdbus", "GetSession", &["youtube"]));
+    assert!(wait(one).contains("LOGIN_INFO") && wait(two).contains("LOGIN_INFO"));
+    assert_eq!(asked.borrow().len(), 2);
+    let who = asked.borrow()[0].clone();
+    assert!(who.ends_with("/gdbus"), "{who}");
+    // remembered
+    assert!(get().contains("LOGIN_INFO") && asked.borrow().len() == 2);
+    assert_eq!(wait(call("gdbus", "RenewSession", &["youtube", &COOKIES.replace("me", "new")])).trim(), "()");
+    assert!(std::fs::read_to_string(store.session()).unwrap().ends_with("new"));
+    // Settings takes it back
+    store.set(&who, "gdbus", false).unwrap();
+    assert!(get().contains("Error.Denied") && asked.borrow().len() == 2);
+    // a program anybody can change is asked about every time
+    let own = tmp.path("gdbus");
+    std::fs::copy(&who, &own).unwrap();
+    for n in [3, 4] {
+        assert!(wait(call(own.to_str().unwrap(), "GetSession", &["youtube"])).contains("LOGIN_INFO"));
+        assert_eq!(asked.borrow().len(), n);
+    }
+
+    // the real question
+    let said = Rc::new(std::cell::Cell::new(None));
+    let s = said.clone();
+    let d = accounts::dialog(&accounts::Caller { key: "org.example.App".into(), name: "An App".into(), lasting: true }, Box::new(move |a| s.set(Some(a))));
+    d.present(gtk::Widget::NONE);
+    spin("the question", || d.is_mapped());
+    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+        let end = Instant::now() + Duration::from_millis(600);
+        spin("it is drawn", || Instant::now() > end);
+        let shot = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("question.png")).status();
+        eprintln!("gui: picture: {shot:?}");
+    }
+    d.close();
+    spin("closed", || said.get().is_some());
+    assert_eq!(said.get(), Some(Answer::NotNow));
+    let _ = bus.close_sync(gio::Cancellable::NONE);
+    // (down() waits half a minute for GTK to let go of the bus)
+    test_bus.stop();
+    std::mem::forget(test_bus);
 }
 
 fn datetime_and_about(app: &adw::Application) {
@@ -1110,7 +1210,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 14] = [
+        let scenarios: [(&str, Scenario); 15] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -1124,6 +1224,7 @@ fn main() {
             ("updates without curl", updates_no_curl),
             ("privacy", privacy),
             ("accounts", accounts),
+            ("the accounts service", accounts_service),
             ("settings of apps", app_settings),
         ];
         for (name, s) in scenarios {

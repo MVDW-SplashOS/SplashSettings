@@ -1,5 +1,6 @@
 //! SplashOS Settings (see README.md).
 
+pub mod accounts;
 pub mod advanced;
 pub mod appsettings;
 pub mod devices;

@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=com.splashos.Accounts
+Exec=/usr/bin/splash-accounts

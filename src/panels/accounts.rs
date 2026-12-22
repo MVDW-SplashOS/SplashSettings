@@ -1,17 +1,18 @@
 //! Accounts: signing in to Google, for the YouTube recommendations in Media
 //! Player. Surf (`surf-browser --sign-in=FILE`) shows Google's own page and
 //! leaves the session in FILE; Settings never sees a password. Signing out
-//! deletes the file.
+//! deletes the file. Apps get the session from splash-accounts
+//! (src/accounts.rs); the switches here say which.
 
+use crate::accounts::{Grant, Store};
 use crate::appsettings::Dirs;
 use crate::gui::{self, Config};
 use adw::prelude::*;
-use std::cell::Cell;
+use gtk::glib;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
-/// Where Media Player looks (SplashPlayer's account.rs).
-const SESSION: &str = "splashos/accounts/google.cookies";
 const DEVICES: &str = "https://myaccount.google.com/device-activity";
 
 const EXPLAIN: &str = "Sign in to see your YouTube recommendations and subscriptions in Media Player.";
@@ -27,6 +28,9 @@ pub struct Accounts {
     pub sign_out: gtk::Button,
     pub devices: adw::ActionRow,
     pub session: PathBuf,
+    store: Store,
+    pub apps: adw::PreferencesGroup,
+    pub grants: RefCell<Vec<(Grant, adw::SwitchRow)>>,
     /// Google's page is open
     busy: Cell<bool>,
 }
@@ -47,10 +51,12 @@ impl Accounts {
         let devices = adw::ActionRow::builder().title("Where You Are Signed In").subtitle("Google's list, where you can also end this session").activatable(true).build();
         devices.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
         more.add(&devices);
+        let apps = gui::group("Apps With Access", "Other apps have to ask you first.");
+        content.add(&apps);
         content.add(&more);
         let page = gui::page("Accounts", &content, None);
-        let session = Dirs::from_sys(&*cfg.sys).user_data.join(SESSION);
-        let a = Rc::new_cyclic(|me| Accounts { cfg: cfg.clone(), me: me.clone(), page, google, sign_in, sign_out, devices, session, busy: Cell::new(false) });
+        let store = Store::new(&Dirs::from_sys(&*cfg.sys));
+        let a = Rc::new_cyclic(|me| Accounts { cfg: cfg.clone(), me: me.clone(), page, google, sign_in, sign_out, devices, session: store.session(), store, apps, grants: RefCell::default(), busy: Cell::new(false) });
         let me = a.me.clone();
         a.sign_in.connect_clicked(move |_| {
             if let Some(a) = me.upgrade() {
@@ -83,6 +89,29 @@ impl Accounts {
         self.sign_in.set_sensitive(browser && !self.busy.get());
         self.sign_out.set_visible(signed_in);
         self.devices.set_visible(signed_in);
+        self.apps.set_visible(signed_in);
+        self.show_grants();
+    }
+
+    fn show_grants(&self) {
+        let now = self.store.grants();
+        if self.grants.borrow().iter().map(|(g, _)| g).eq(&now) {
+            return;
+        }
+        for (_, row) in self.grants.take() {
+            self.apps.remove(&row);
+        }
+        for g in now {
+            let row = adw::SwitchRow::builder().title(glib::markup_escape_text(&g.name)).subtitle(glib::markup_escape_text(&g.key)).active(g.allowed).build();
+            let (store, grant) = (self.store.clone(), g.clone());
+            row.connect_active_notify(move |row| {
+                if let Err(e) = store.set(&grant.key, &grant.name, row.is_active()) {
+                    gui::toast(row, &e);
+                }
+            });
+            self.apps.add(&row);
+            self.grants.borrow_mut().push((g, row));
+        }
     }
 
     fn start(&self) {
