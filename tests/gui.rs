@@ -11,6 +11,7 @@ use gtk::glib;
 use splash_settings::gui::{self, Config, Spawn, Window};
 use splash_settings::panels::apps::{AppPanel, Row};
 use serde_json::{json, Value};
+use splash_settings::panels::devices::Devices;
 use splash_settings::panels::displays::{Displays, SIZES};
 use splash_settings::panels::{appearance::Appearance, bluetooth::Bluetooth, datetime::DateTime, network::Network, sound::Sound, updates::Phase, updates::Updates, about::About, privacy::Privacy};
 use splash_settings::sys::{FakeSys, Out, Sys};
@@ -20,6 +21,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const SUM: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[path = "../src/devices/fixture.rs"]
+mod fixture;
 
 struct Tmp(PathBuf);
 
@@ -144,7 +148,7 @@ fn world(name: &str) -> World {
     let desktop: Rc<Desktop> = Rc::default();
     let d = desktop.clone();
     let wayfire: splash_settings::wayfire::Call = Rc::new(move |method, data| d.call(method, data));
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire });
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, devices: vec!["devices".into()], root: tmp.path("root") });
     World { sys, slow, cfg, tmp, actions, desktop }
 }
 
@@ -525,6 +529,64 @@ fn displays(app: &adw::Application) {
     (win.panel("displays").refresh)();
     settle();
     assert!(d.monitor.is_visible() && !d.which.is_visible() && !d.on.is_visible() && !d.mode.is_visible() && !d.between.is_visible());
+    win.window.close();
+}
+
+fn devices(app: &adw::Application) {
+    let w = world("devices");
+    fixture::computer(&w.cfg.root);
+    w.sys.on("udevadm info --export-db", Out::ok(fixture::UDEV));
+    let win = open(app, &w, "devices");
+    let d = win.panel("devices").get::<Devices>();
+    let row = |key: &str| {
+        let rows = d.rows.borrow();
+        let r = rows.iter().find(|r| r.device.key == key).unwrap_or_else(|| panic!("no {key}"));
+        (r.row.clone(), r.switch.clone())
+    };
+    const HDMI: &str = "pci:10de:0fb9:0000:01:00.1";
+    const KEYBOARD: &str = "input:AT_Keyboard:isa0060_serio0_input0";
+    assert_eq!(d.groups.borrow().len(), 6);
+    let (hdmi, on) = row(HDMI);
+    assert_eq!((hdmi.title().as_str(), hdmi.subtitle().as_deref()), ("GP107GL <HDMI> & Audio", Some("NVIDIA Corporation")));
+    assert!(on.is_active() && on.is_sensitive());
+    let (graphics, locked) = row("pci:10de:1c82:0000:01:00.0");
+    assert!(!locked.is_sensitive() && graphics.subtitle().unwrap().contains("the screen is connected"));
+    assert!(w.slow.calls.borrow().is_empty(), "showing changes nothing");
+
+    // off
+    on.set_active(false);
+    assert!(w.slow.ran(&format!("devices disable {HDMI}")));
+    assert!(!on.is_sensitive() && !row(KEYBOARD).1.is_sensitive(), "one at a time");
+    fixture::put(&w.cfg.root, "sys/bus/pci/devices/0000:01:00.1", &[("driver_override", "splashos-disabled")]);
+    spin("switched off", || on.is_sensitive());
+    assert!(!on.is_active() && !on.state());
+    assert_eq!(hdmi.subtitle().as_deref(), Some("Off"));
+
+    // on, but refused: the switch goes back
+    w.slow.once("devices enable", Out::fail("Not authorized\n"));
+    on.set_active(true);
+    spin("refused", || on.is_sensitive());
+    assert!(!on.is_active() && !on.state());
+
+    // input devices ask first
+    let (_, keyboard) = row(KEYBOARD);
+    keyboard.set_active(false);
+    let ask = d.confirm.borrow().clone().expect("asks");
+    ask.emit_by_name::<()>("response", &[&"cancel"]);
+    settle();
+    assert!(keyboard.is_active() && !w.slow.ran("devices disable input"));
+    keyboard.set_active(false);
+    let ask = d.confirm.borrow().clone().expect("asks");
+    ask.emit_by_name::<()>("response", &[&"off"]);
+    assert!(w.slow.ran(&format!("devices disable {KEYBOARD}")));
+    spin("done", || keyboard.is_sensitive());
+
+    // details; plugged in while the page is open
+    adw::prelude::ActionRowExt::activate(&hdmi);
+    assert_eq!(d.dialog.borrow().as_ref().unwrap().title(), "GP107GL <HDMI> & Audio");
+    let before = d.rows.borrow().len();
+    fixture::usb(&w.cfg.root, "1-5", ("04b8", "0005"), ["EPSON", "Printer", "1"], &[("07", "01", "02")]);
+    spin("noticed", || d.rows.borrow().len() == before + 1);
     win.window.close();
 }
 
@@ -950,11 +1012,12 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 11] = [
+        let scenarios: [(&str, Scenario); 12] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
             ("displays", displays),
+            ("devices", devices),
             ("appearance", appearance),
             ("date & time, about", datetime_and_about),
             ("updates from a file", updates_from_file),

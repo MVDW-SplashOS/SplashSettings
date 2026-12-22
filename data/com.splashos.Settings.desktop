@@ -6,6 +6,6 @@ Exec=splash-settings
 Icon=preferences-system
 Terminal=false
 Categories=GTK;Settings;DesktopSettings;
-Keywords=wifi;network;bluetooth;display;monitor;screen;resolution;scale;sound;volume;dark;accent;time;timezone;update;upgrade;privacy;about;
+Keywords=wifi;network;bluetooth;display;monitor;device;hardware;driver;screen;resolution;scale;sound;volume;dark;accent;time;timezone;update;upgrade;privacy;about;
 StartupNotify=true
 DBusActivatable=true

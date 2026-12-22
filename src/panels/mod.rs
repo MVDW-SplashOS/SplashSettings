@@ -5,6 +5,7 @@ pub mod apps;
 pub mod appearance;
 pub mod bluetooth;
 pub mod datetime;
+pub mod devices;
 pub mod displays;
 pub mod network;
 pub mod privacy;
@@ -48,6 +49,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let net = network::Network::new(cfg, window);
     let bt = bluetooth::Bluetooth::new(cfg);
     let displays = displays::Displays::new(cfg, window);
+    let devices = devices::Devices::new(cfg);
     let snd = sound::Sound::new(cfg);
     let look = appearance::Appearance::new(cfg);
     let time = datetime::DateTime::new(cfg);
@@ -60,6 +62,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
         panel("displays", "Displays", "video-display-symbolic", displays.page.clone(), displays, displays::Displays::refresh),
         panel("sound", "Sound", "audio-volume-high-symbolic", snd.page.clone(), snd, sound::Sound::refresh),
         panel("appearance", "Appearance", "applications-graphics-symbolic", look.page.clone(), look, appearance::Appearance::refresh),
+        panel("devices", "Devices", "preferences-system-devices-symbolic", devices.page.clone(), devices, devices::Devices::refresh),
         panel("datetime", "Date & Time", "preferences-system-time-symbolic", time.page.clone(), time, datetime::DateTime::refresh),
         panel("updates", "System Update", "software-update-available-symbolic", up.page.clone(), up, updates::Updates::refresh),
         panel("privacy", "Privacy", "preferences-system-privacy-symbolic", privacy.page.clone(), privacy, privacy::Privacy::refresh),

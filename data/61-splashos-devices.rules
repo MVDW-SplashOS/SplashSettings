@@ -1,0 +1,3 @@
+# Devices switched off in Settings stay off when they appear (again). At
+# boot most appear before /var is mounted: splash-devices.service does those.
+ACTION=="add", SUBSYSTEM=="pci|usb|input", TEST=="/var/lib/splashos/devices/disabled", RUN+="/usr/bin/splash-devices apply $devpath"

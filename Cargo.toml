@@ -17,6 +17,10 @@ path = "src/bin/splash-settings.rs"
 name = "splash-update"
 path = "src/bin/splash-update.rs"
 
+[[bin]]
+name = "splash-devices"
+path = "src/bin/splash-devices.rs"
+
 # GTK must own the main thread: the GUI tests bring their own main()
 [[test]]
 name = "gui"

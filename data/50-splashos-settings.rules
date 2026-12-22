@@ -8,6 +8,8 @@ polkit.addRule(function(action, subject) {
     switch (action.id) {
     // System Update: stage, cancel and dismiss a queued update
     case "com.splashos.update":
+    // Devices: switch one on or off
+    case "com.splashos.devices":
     // Date & Time
     case "org.freedesktop.timedate1.set-timezone":
     case "org.freedesktop.timedate1.set-ntp":

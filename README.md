@@ -10,6 +10,7 @@ desktop, so it doesn't use GNOME Settings.
 | Displays | the `splash-displays` Wayfire plugin of SplashShell, over Wayfire's IPC (`$WAYFIRE_SOCKET`) |
 | Sound | PipeWire / PulseAudio (`pactl`) |
 | Appearance | dark style and accent colour (`gsettings`) |
+| Devices | `/sys` and udev, `splash-devices` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
@@ -32,6 +33,19 @@ together.
 a Settings that is already running. Apps open a panel over D-Bus: the action
 `show-panel` on `com.splashos.Settings`, which is D-Bus activatable
 (`data/com.splashos.Settings.service`).
+
+## Devices
+
+The Devices page lists what is in and on the computer and switches it off
+through the root helper `splash-devices` (pkexec). A USB device has a row
+for each thing it does, so a webcam's microphone can be off while the
+camera works. Off is the kernel's own: no driver may bind (PCI), the
+interfaces are not authorized (USB), the input is inhibited (built-in
+keyboards and touchpads). `/var/lib/splashos/devices/disabled` remembers
+it; `splash-devices.service` applies that at boot and a udev rule when a
+device is plugged in. Graphics cards, disks in use and the last input device
+cannot be switched off. If somebody locks themselves out: start with
+`splashos.devices=all` on the kernel command line, everything stays on.
 
 ## System updates
 
@@ -57,11 +71,12 @@ An image or patch can also be installed from a file.
 cargo build --release --offline     # crates are vendored (vendor/)
 ```
 
-It installs `splash-settings` and `splash-update`, plus the files in `data/`:
+It installs `splash-settings`, `splash-update` and `splash-devices`, plus the files in `data/`:
 - the desktop entry and the D-Bus service file
-- the polkit action for `splash-update`
-- rules that let administrators at the computer update, set the time and
-  rename it without a password
+- the polkit actions for `splash-update` and `splash-devices`
+- the udev rule and the service that keep devices off
+- rules that let administrators at the computer update, switch devices,
+  set the time and rename it without a password
 
 The BuildScripts package is `splash_settings`.
 

@@ -34,6 +34,10 @@ pub struct Config {
     pub activate: panels::apps::Activate,
     /// calls the compositor (the Displays panel)
     pub wayfire: crate::wayfire::Call,
+    /// the root helper of the Devices panel
+    pub devices: Vec<String>,
+    /// where /sys, /proc and /var are ("/")
+    pub root: PathBuf,
 }
 
 /// The real spawner: a worker thread runs the command, the main loop gets
@@ -61,6 +65,7 @@ impl Config {
     /// environment (see the README).
     pub fn from_env(sys: Rc<dyn Sys>, spawn: Spawn) -> Config {
         let helper = words(&sys.env("SPLASH_SETTINGS_HELPER").unwrap_or_else(|| "pkexec /usr/bin/splash-update".into()));
+        let devices = words(&sys.env("SPLASH_SETTINGS_DEVICES").unwrap_or_else(|| "pkexec /usr/bin/splash-devices".into()));
         let curl = sys.env("SPLASH_SETTINGS_CURL").unwrap_or_else(|| "curl".into());
         let reboot = words(&sys.env("SPLASH_SETTINGS_REBOOT").unwrap_or_else(|| "systemctl reboot".into()));
         let cache = sys
@@ -69,7 +74,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
-        Config { sys, spawn, helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real() }
+        Config { sys, spawn, helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), devices, root: "/".into() }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {
@@ -313,6 +318,7 @@ mod tests {
         let f = Rc::new(FakeSys::new());
         let c = Config::from_env(f.clone(), real_spawn());
         assert_eq!(c.helper, ["pkexec", "/usr/bin/splash-update"]);
+        assert_eq!(c.devices, ["pkexec", "/usr/bin/splash-devices"]);
         assert_eq!((c.curl.as_str(), c.reboot.clone()), ("curl", vec!["systemctl".to_string(), "reboot".to_string()]));
         assert_eq!(c.cache, PathBuf::from("/tmp/.cache/splashos-updates"));
         f.set_env("HOME", "/home/u");
