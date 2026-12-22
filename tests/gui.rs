@@ -543,6 +543,21 @@ fn appearance(app: &adw::Application) {
     assert!(w.sys.ran("gsettings set org.gnome.desktop.interface color-scheme prefer-dark"));
     a.accents[7].set_active(true);
     assert!(w.sys.ran("gsettings set org.gnome.desktop.interface accent-color purple"));
+    // off, and on again with the color it had
+    assert!(!a.colored.is_visible(), "a schema without none");
+    w.sys.on("gsettings range org.gnome.desktop.interface accent-color", Out::ok("enum\n'blue'\n'none'\n"));
+    w.sys.first("gsettings get org.gnome.desktop.interface accent-color", Out::ok("'purple'\n"));
+    (win.panel("appearance").refresh)();
+    assert!(a.colored.is_visible() && a.colored.is_active());
+    a.colored.set_active(false);
+    assert!(w.sys.ran("gsettings set org.gnome.desktop.interface accent-color none") && !a.swatches.is_visible());
+    w.sys.calls.borrow_mut().clear();
+    a.colored.set_active(true);
+    assert!(w.sys.ran("gsettings set org.gnome.desktop.interface accent-color purple") && a.swatches.is_visible());
+    w.sys.calls.borrow_mut().clear();
+    w.sys.first("gsettings get org.gnome.desktop.interface accent-color", Out::ok("'none'\n"));
+    (win.panel("appearance").refresh)();
+    assert!(!a.colored.is_active() && !a.swatches.is_visible() && !w.sys.ran("gsettings set"));
     w.sys.first("gsettings get org.gnome.desktop.interface accent-color", Out::fail("No such key"));
     (win.panel("appearance").refresh)();
     assert!(!a.accent_group.is_visible());

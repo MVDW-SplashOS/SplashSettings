@@ -18,6 +18,9 @@ pub const ACCENTS: [(&str, &str); 9] = [
     ("slate", "#6f8396"),
 ];
 
+/// "No accent color": SplashOS adds it to the schema.
+const NONE: &str = "none";
+
 /// `gsettings get` prints 'value'
 pub fn unquote(s: &str) -> String {
     s.trim().trim_matches('\'').to_string()
@@ -30,7 +33,11 @@ pub struct Appearance {
     pub light: gtk::ToggleButton,
     pub dark: gtk::ToggleButton,
     pub accent_group: adw::PreferencesGroup,
+    pub colored: adw::SwitchRow,
+    pub swatches: gtk::Box,
     pub accents: Vec<gtk::ToggleButton>,
+    /// the color to go back to when accent colors are switched on again
+    last: std::cell::Cell<usize>,
     syncing: std::cell::Cell<bool>,
 }
 
@@ -68,6 +75,8 @@ impl Appearance {
         let accent_group = gui::group("Accent Color", "");
         let swatches = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         swatches.set_halign(gtk::Align::Center);
+        swatches.set_margin_top(18);
+        let colored = adw::SwitchRow::builder().title("Use an Accent Color").subtitle("For buttons, switches and selections; otherwise they are gray").build();
         let mut css = String::from(CSS);
         let mut accents: Vec<gtk::ToggleButton> = Vec::new();
         for (name, color) in ACCENTS {
@@ -82,6 +91,7 @@ impl Appearance {
             swatches.append(&b);
             accents.push(b);
         }
+        accent_group.add(&colored);
         accent_group.add(&swatches);
         content.add(&style);
         content.add(&accent_group);
@@ -91,7 +101,7 @@ impl Appearance {
             gtk::style_context_add_provider_for_display(&d, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
         let page = gui::page("Appearance", &content, None);
-        let a = Rc::new_cyclic(|me| Appearance { cfg: cfg.clone(), me: me.clone(), page, light, dark, accent_group, accents, syncing: Default::default() });
+        let a = Rc::new_cyclic(|me| Appearance { cfg: cfg.clone(), me: me.clone(), page, light, dark, accent_group, colored, swatches, accents, last: Default::default(), syncing: Default::default() });
         for (b, value) in [(&a.light, "default"), (&a.dark, "prefer-dark")] {
             let me = a.me.clone();
             b.connect_toggled(move |b| {
@@ -101,10 +111,22 @@ impl Appearance {
                 }
             });
         }
-        for (b, (name, _)) in a.accents.iter().zip(ACCENTS) {
+        let me = a.me.clone();
+        a.colored.connect_active_notify(move |s| {
+            let Some(a) = me.upgrade() else { return };
+            a.swatches.set_visible(s.is_active());
+            if !a.syncing.get() {
+                let name = if s.is_active() { ACCENTS[a.last.get()].0 } else { NONE };
+                a.cfg.sys.run("gsettings", &["set", SCHEMA, "accent-color", name]);
+            }
+        });
+        for (i, (b, (name, _))) in a.accents.iter().zip(ACCENTS).enumerate() {
             let me = a.me.clone();
             b.connect_toggled(move |b| {
                 let Some(a) = me.upgrade() else { return };
+                if b.is_active() {
+                    a.last.set(i);
+                }
                 if b.is_active() && !a.syncing.get() {
                     a.cfg.sys.run("gsettings", &["set", SCHEMA, "accent-color", name]);
                 }
@@ -121,7 +143,13 @@ impl Appearance {
         let accent = sys.run("gsettings", &["get", SCHEMA, "accent-color"]);
         // older desktop schemas have no accent colors
         self.accent_group.set_visible(accent.ok);
+        // a schema without "none" cannot switch them off
+        self.colored.set_visible(sys.run("gsettings", &["range", SCHEMA, "accent-color"]).stdout.lines().any(|l| unquote(l) == NONE));
         let accent = unquote(&accent.stdout);
+        self.colored.set_active(accent != NONE);
+        self.swatches.set_visible(accent != NONE);
+        // something is checked also when the colors come back
+        self.accents[self.last.get()].set_active(true);
         if let Some(i) = ACCENTS.iter().position(|(n, _)| *n == accent) {
             self.accents[i].set_active(true);
         }
