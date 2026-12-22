@@ -35,7 +35,7 @@ pub const PATH: &str = "/com/splashos/Accounts";
 pub const INTERFACE: &str = "com.splashos.Accounts1";
 const YOUTUBE: &str = "youtube";
 /// Signing in says what it is for: this one needs no question.
-const PLAYER: (&str, &str) = ("/usr/bin/splash-player", "Media Player");
+const PLAYER: (&str, &str) = ("/usr/bin/splash-media", "Media");
 
 const XML: &str = r#"<node><interface name="com.splashos.Accounts1">
 <method name="ListAccounts"><arg type="as" direction="out"/></method>

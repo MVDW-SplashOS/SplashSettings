@@ -749,7 +749,7 @@ fn accounts(app: &adw::Application) {
         let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("accounts.png")).status();
     }
 
-    // who may use it: Media Player, and an app that was allowed
+    // who may use it: Media, and an app that was allowed
     assert!(a.apps.is_visible() && a.grants.borrow().len() == 1);
     let store = splash_settings::accounts::Store(file.parent().unwrap().into());
     store.set("org.example.App", "An <App>", true).unwrap();

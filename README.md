@@ -13,7 +13,7 @@ desktop, so it doesn't use GNOME Settings.
 | Devices | `/sys` and udev, `splash-devices` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
-| Accounts | Google, for YouTube in Media Player; Surf shows Google's sign-in page |
+| Accounts | Google, for YouTube in Media; Surf shows Google's sign-in page |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
 | About | `hostnamectl`, `/proc` |
 | Apps | the settings other apps declare (below) |
@@ -49,7 +49,7 @@ The Accounts page signs in to Google in a window of Surf
 to apps that ask for it over D-Bus (`com.splashos.Accounts`, started when it
 is needed): it asks the user the first time and remembers the answer in
 `~/.local/share/splashos/accounts/permissions.json`, which the switches on the
-page change. Media Player is allowed from the start. Who asks is read from
+page change. Media is allowed from the start. Who asks is read from
 the bus and `/proc`, not from what the app says. Programs that anybody can
 replace, and interpreters such as Python, are asked about every time.
 

@@ -15,7 +15,7 @@ use std::rc::{Rc, Weak};
 
 const DEVICES: &str = "https://myaccount.google.com/device-activity";
 
-const EXPLAIN: &str = "Sign in to see your YouTube recommendations and subscriptions in Media Player.";
+const EXPLAIN: &str = "Sign in to see your YouTube recommendations and subscriptions in Media.";
 const KEPT: &str = "You sign in on Google's own page. Only the YouTube session is kept, in a file that only your \
 user can read. Your password is not kept, and your mail and other Google data are not used.";
 
@@ -132,7 +132,7 @@ impl Accounts {
     }
 
     fn ask(&self) {
-        let d = adw::AlertDialog::new(Some("Sign Out of Google?"), Some("Media Player will no longer show your recommendations and subscriptions."));
+        let d = adw::AlertDialog::new(Some("Sign Out of Google?"), Some("Media will no longer show your recommendations and subscriptions."));
         d.add_responses(&[("cancel", "Cancel"), ("out", "Sign Out")]);
         d.set_response_appearance("out", adw::ResponseAppearance::Destructive);
         d.set_close_response("cancel");
