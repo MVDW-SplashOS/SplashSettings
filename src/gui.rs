@@ -49,7 +49,8 @@ pub fn real_spawn() -> Spawn {
         glib::spawn_future_local(async move {
             let out = gio::spawn_blocking(move || {
                 let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-                RealSys::default().run(&argv[0], &args)
+                // not on the main thread: somebody may be typing a password
+                RealSys::patient().run(&argv[0], &args)
             })
             .await
             .unwrap_or_else(|_| Out::fail("the command crashed"));

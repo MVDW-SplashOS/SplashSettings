@@ -13,6 +13,7 @@ desktop, so it doesn't use GNOME Settings.
 | Devices | `/sys` and udev, `splash-devices` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
+| Accounts | Google, for YouTube in Media Player; Surf shows Google's sign-in page |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
 | About | `hostnamectl`, `/proc` |
 | Apps | the settings other apps declare (below) |

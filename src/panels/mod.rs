@@ -1,6 +1,7 @@
 //! The panels, in sidebar order.
 
 pub mod about;
+pub mod accounts;
 pub mod apps;
 pub mod appearance;
 pub mod bluetooth;
@@ -52,6 +53,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let devices = devices::Devices::new(cfg);
     let snd = sound::Sound::new(cfg);
     let look = appearance::Appearance::new(cfg);
+    let accounts = accounts::Accounts::new(cfg);
     let time = datetime::DateTime::new(cfg);
     let up = updates::Updates::new(cfg, window);
     let privacy = privacy::Privacy::new(cfg);
@@ -62,6 +64,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
         panel("displays", "Displays", "video-display-symbolic", displays.page.clone(), displays, displays::Displays::refresh),
         panel("sound", "Sound", "audio-volume-high-symbolic", snd.page.clone(), snd, sound::Sound::refresh),
         panel("appearance", "Appearance", "applications-graphics-symbolic", look.page.clone(), look, appearance::Appearance::refresh),
+        panel("accounts", "Accounts", "avatar-default-symbolic", accounts.page.clone(), accounts, accounts::Accounts::refresh),
         panel("devices", "Devices", "preferences-system-devices-symbolic", devices.page.clone(), devices, devices::Devices::refresh),
         panel("datetime", "Date & Time", "preferences-system-time-symbolic", time.page.clone(), time, datetime::DateTime::refresh),
         panel("updates", "System Update", "software-update-available-symbolic", up.page.clone(), up, updates::Updates::refresh),

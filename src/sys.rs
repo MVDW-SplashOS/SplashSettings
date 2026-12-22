@@ -80,6 +80,11 @@ impl Default for RealSys {
 }
 
 impl RealSys {
+    /// For commands that wait for a person.
+    pub fn patient() -> RealSys {
+        RealSys { limit: std::time::Duration::from_secs(3600), ..RealSys::default() }
+    }
+
     fn command(&self, cmd: &str, args: &[&str]) -> Command {
         let mut c = Command::new(cmd);
         c.args(args).env("PATH", &self.path).stdin(Stdio::null());

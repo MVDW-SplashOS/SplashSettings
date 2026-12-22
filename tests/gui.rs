@@ -13,7 +13,7 @@ use splash_settings::panels::apps::{AppPanel, Row};
 use serde_json::{json, Value};
 use splash_settings::panels::devices::Devices;
 use splash_settings::panels::displays::{Displays, SIZES};
-use splash_settings::panels::{appearance::Appearance, bluetooth::Bluetooth, datetime::DateTime, network::Network, sound::Sound, updates::Phase, updates::Updates, about::About, privacy::Privacy};
+use splash_settings::panels::{accounts::Accounts, appearance::Appearance, bluetooth::Bluetooth, datetime::DateTime, network::Network, sound::Sound, updates::Phase, updates::Updates, about::About, privacy::Privacy};
 use splash_settings::sys::{FakeSys, Out, Sys};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -712,6 +712,55 @@ fn privacy(app: &adw::Application) {
     win.window.close();
 }
 
+fn accounts(app: &adw::Application) {
+    let w = world("accounts");
+    let win = open(app, &w, "accounts");
+    let a = win.panel("accounts").get::<Accounts>();
+    let file = w.tmp.path("home/.local/share/splashos/accounts/google.cookies");
+    assert_eq!(a.session, file);
+    // without the browser
+    assert!(a.sign_in.is_visible() && !a.sign_in.is_sensitive() && !a.sign_out.is_visible());
+
+    w.sys.command("surf-browser");
+    (win.panel("accounts").refresh)();
+    assert_eq!(a.google.subtitle().as_deref(), Some("Not signed in"));
+
+    // the window is closed again
+    let run = format!("surf-browser --sign-in={}", file.display());
+    w.slow.once(&run, Out::fail(""));
+    a.sign_in.emit_clicked();
+    assert_eq!(a.google.subtitle().as_deref(), Some("Waiting for the sign-in window"));
+    assert!(!a.sign_in.is_sensitive());
+    spin("closed", || a.sign_in.is_sensitive());
+    assert_eq!(a.google.subtitle().as_deref(), Some("Not signed in"));
+
+    // signed in
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    w.slow.on(&run, Out::ok(""));
+    a.sign_in.emit_clicked();
+    std::fs::write(&file, "session").unwrap();
+    spin("signed in", || a.sign_out.is_visible());
+    assert!(!a.sign_in.is_visible() && a.devices.is_visible());
+    assert_eq!(a.google.subtitle().as_deref(), Some("Signed in to YouTube"));
+    settle();
+    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+        std::thread::sleep(Duration::from_millis(300));
+        settle();
+        let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("accounts.png")).status();
+    }
+
+    // out: only after the question
+    a.sign_out.emit_clicked();
+    settle();
+    let d = win.window.visible_dialog().and_downcast::<adw::AlertDialog>().expect("a question");
+    assert!(file.exists());
+    d.emit_by_name_with_details::<()>("response", glib::Quark::from_str("out"), &[&"out"]);
+    d.force_close();
+    spin("signed out", || a.sign_in.is_visible());
+    assert!(!file.exists());
+    win.window.close();
+}
+
 fn datetime_and_about(app: &adw::Application) {
     let w = world("time");
     w.sys.on("timedatectl show", Out::ok("Timezone=Europe/Amsterdam\nNTP=yes\nTimeUSec=Wed 2026-12-09 12:00:00 CET\n"));
@@ -1061,7 +1110,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 13] = [
+        let scenarios: [(&str, Scenario); 14] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -1074,6 +1123,7 @@ fn main() {
             ("updates from the server", updates_from_server),
             ("updates without curl", updates_no_curl),
             ("privacy", privacy),
+            ("accounts", accounts),
             ("settings of apps", app_settings),
         ];
         for (name, s) in scenarios {
