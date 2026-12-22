@@ -1,10 +1,12 @@
 //! SplashOS Settings (see README.md).
 
 pub mod appsettings;
+pub mod displays;
 pub mod helper;
 pub mod osrelease;
 pub mod sys;
 pub mod units;
 pub mod update;
+pub mod wayfire;
 pub mod gui;
 pub mod panels;

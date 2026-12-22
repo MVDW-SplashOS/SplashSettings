@@ -10,6 +10,8 @@ use adw::prelude::*;
 use gtk::glib;
 use splash_settings::gui::{self, Config, Spawn, Window};
 use splash_settings::panels::apps::{AppPanel, Row};
+use serde_json::{json, Value};
+use splash_settings::panels::displays::{Displays, SIZES};
 use splash_settings::panels::{appearance::Appearance, bluetooth::Bluetooth, datetime::DateTime, network::Network, sound::Sound, updates::Phase, updates::Updates, about::About, privacy::Privacy};
 use splash_settings::sys::{FakeSys, Out, Sys};
 use std::os::unix::fs::PermissionsExt;
@@ -62,6 +64,61 @@ struct World {
     tmp: Tmp,
     /// actions of other apps that were run: "bus path action target"
     actions: Rc<std::cell::RefCell<Vec<String>>>,
+    desktop: Rc<Desktop>,
+}
+
+/// The splash-displays plugin: `state` is what it says, `calls` what it was
+/// told.
+#[derive(Default)]
+struct Desktop {
+    state: std::cell::RefCell<Option<Value>>,
+    before: std::cell::RefCell<Option<Value>>,
+    calls: std::cell::RefCell<Vec<(String, Value)>>,
+}
+
+impl Desktop {
+    fn call(&self, method: &str, data: Value) -> Option<Value> {
+        let mut state = self.state.borrow_mut();
+        let now = state.as_mut()?;
+        let method = method.strip_prefix("splash-displays/").unwrap();
+        if method == "get" {
+            return Some(now.clone());
+        }
+        self.calls.borrow_mut().push((method.into(), data.clone()));
+        match method {
+            "apply" => {
+                if data["monitors"][0]["scale"] == 0.75 {
+                    return Some(json!({"error": "bad scale"}));
+                }
+                *self.before.borrow_mut() = (data["confirm"] != 0).then(|| now.clone());
+                for (m, new) in now["monitors"].as_array_mut().unwrap().iter_mut().zip(data["monitors"].as_array().unwrap()) {
+                    for (k, v) in new.as_object().unwrap() {
+                        m[k] = v.clone();
+                    }
+                }
+                for k in ["primary", "mirror", "match_scale"] {
+                    now[k] = data[k].clone();
+                }
+            }
+            "confirm" => {
+                if self.before.take().is_none() {
+                    return Some(json!({"error": "nothing to confirm"}));
+                }
+            }
+            "revert" => {
+                if let Some(b) = self.before.take() {
+                    *now = b;
+                }
+            }
+            "set-natural-pointer" => now["natural_pointer"] = data["enabled"].clone(),
+            _ => panic!("{method}"),
+        }
+        Some(json!({"result": "ok"}))
+    }
+
+    fn last(&self, method: &str) -> Value {
+        self.calls.borrow().iter().rev().find(|c| c.0 == method).unwrap_or_else(|| panic!("no {method}")).1.clone()
+    }
 }
 
 fn world(name: &str) -> World {
@@ -84,8 +141,11 @@ fn world(name: &str) -> World {
         a.borrow_mut().push(format!("{} {} {action} {}", app.bus_name, app.object_path(), target.unwrap_or("-")));
         done(if action == "fail" { Err("no such action".into()) } else { Ok(()) });
     });
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate });
-    World { sys, slow, cfg, tmp, actions }
+    let desktop: Rc<Desktop> = Rc::default();
+    let d = desktop.clone();
+    let wayfire: splash_settings::wayfire::Call = Rc::new(move |method, data| d.call(method, data));
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire });
+    World { sys, slow, cfg, tmp, actions, desktop }
 }
 
 fn spin(what: &str, cond: impl Fn() -> bool) {
@@ -304,9 +364,167 @@ fn sound(app: &adw::Application) {
     (win.panel("sound").refresh)();
     assert_eq!(s.input.group.description().as_deref(), Some("No devices"));
     assert!(!s.input.volume.is_sensitive());
+    // no sound card: PipeWire's placeholder is not a device
+    w.sys.first("pactl -f json list sinks", Out::ok(r#"[{"name": "auto_null", "description": "Dummy Output", "mute": false, "volume": {}}]"#));
+    w.sys.first("pactl get-default-sink", Out::ok("auto_null\n"));
+    (win.panel("sound").refresh)();
+    assert!(s.output.group.description().unwrap().contains("No sound card"));
+    assert!(s.output.nodes.borrow().is_empty() && !s.output.volume.is_sensitive());
     w.sys.first("pactl info", Out::fail(""));
     (win.panel("sound").refresh)();
     assert!(s.unavailable.is_visible() && !s.output.group.is_visible());
+    win.window.close();
+}
+
+fn displays(app: &adw::Application) {
+    let w = world("displays");
+    let win = open(app, &w, "displays");
+    let d = win.panel("displays").get::<Displays>();
+    assert!(d.unavailable.is_visible() && !d.monitor.is_visible() && !d.changes.reveals_child(), "no Wayfire");
+
+    // two 27" monitors, 1440p and 1080p; the second does not say its size
+    let monitors = |first: Value, second: Value| {
+        let mode = |w: i64, h: i64, r: i64| json!({"width": w, "height": h, "refresh": r});
+        let mut a = json!({"connector": "DP-1", "make": "Dell", "model": "U2724D", "enabled": true, "width": 2560, "height": 1440, "refresh": 59951,
+            "scale": 1.0, "transform": "normal", "vrr": false, "vrr_supported": true, "native": mode(2560, 1440, 59951), "inches": null,
+            "reported_inches": 27.0, "assumed_inches": 27.0, "x": 0.0, "y": 0.0,
+            "modes": [mode(2560, 1440, 59951), mode(2560, 1440, 144000), mode(1920, 1080, 60000)]});
+        let mut b = json!({"connector": "HDMI-A-1", "make": "AOC", "model": "27B2 <x>", "enabled": true, "width": 1920, "height": 1080, "refresh": 60000,
+            "scale": 1.0, "transform": "normal", "vrr": false, "vrr_supported": false, "native": mode(1920, 1080, 60000), "inches": null,
+            "reported_inches": null, "assumed_inches": 22.9, "x": 597.7, "y": 25.0, "modes": [mode(1920, 1080, 60000)]});
+        for (m, change) in [(&mut a, first), (&mut b, second)] {
+            for (k, v) in change.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+        }
+        json!({"result": "ok", "natural_pointer": true, "primary": "DP-1", "mirror": false, "match_scale": false, "pending": false, "monitors": [a, b]})
+    };
+    *w.desktop.state.borrow_mut() = Some(monitors(json!({}), json!({})));
+    (win.panel("displays").refresh)();
+    settle();
+    assert!(d.mode.is_visible() && d.primary.is_visible());
+    assert!(!d.unavailable.is_visible() && d.arrangement.is_visible() && d.between.is_visible());
+    assert!(d.vrr.is_visible() && !d.changes.reveals_child() && d.natural.is_active());
+    assert!(w.desktop.calls.borrow().is_empty(), "showing changes nothing");
+    assert_eq!((d.size.selected(), d.resolution.selected(), d.rate.selected()), (0, 0, 1));
+
+    // the size of the second: no risk, no question
+    d.which.set_selected(1);
+    settle();
+    assert_eq!(d.selected.get(), 1);
+    assert!(!d.vrr.is_visible());
+    let at27 = SIZES.iter().position(|s| *s == 27.0).unwrap() as u32 + 1;
+    d.size.set_selected(at27);
+    settle();
+    assert!(d.changes.reveals_child());
+    d.apply.emit_clicked();
+    settle();
+    let sent = w.desktop.last("apply");
+    assert_eq!((sent["confirm"].as_i64(), sent["monitors"][1]["inches"].as_f64()), (Some(0), Some(27.0)));
+    assert!(sent["monitors"][1]["y"].as_f64().unwrap().abs() < 0.5, "as high as the other: {sent}");
+    assert!(sent["monitors"][0]["inches"].is_null());
+    assert!(!d.changes.reveals_child() && d.dialog.borrow().is_none());
+    assert_eq!(d.size.selected(), at27);
+
+    // a size that is not listed
+    d.size.set_selected(SIZES.len() as u32 + 1);
+    settle();
+    assert!(d.inches.is_visible() && d.inches.value() == 27.0);
+    d.inches.set_value(26.5);
+    settle();
+    assert_eq!(d.draft.borrow().monitors[1].inches, Some(26.5));
+    d.cancel.emit_clicked();
+    settle();
+    assert_eq!(d.draft.borrow().monitors[1].inches, Some(27.0));
+    assert!(!d.inches.is_visible() && !d.changes.reveals_child());
+
+    // the same size everywhere: the finer one is scaled, and says why
+    d.same_size.set_active(true);
+    settle();
+    assert!((d.draft.borrow().monitors[0].scale - 4.0 / 3.0).abs() < 0.001);
+    assert!(d.scale.is_sensitive(), "the coarser one can be chosen");
+    d.which.set_selected(0);
+    settle();
+    assert!(!d.scale.is_sensitive() && d.scale.subtitle().unwrap().contains("27B2 &lt;x&gt;"));
+    d.apply.emit_clicked();
+    settle();
+    assert_eq!(w.desktop.last("apply")["confirm"], 20);
+    let ask = d.dialog.borrow().clone().expect("asks to keep it");
+    ask.emit_by_name::<()>("response", &[&"keep"]);
+    settle();
+    w.desktop.last("confirm");
+    assert!(d.live.borrow().match_scale && !d.changes.reveals_child());
+    d.same_size.set_active(false);
+    settle();
+    assert_eq!(d.draft.borrow().monitors[0].scale, 1.25);
+    d.cancel.emit_clicked();
+    settle();
+
+    // resolution, rate, orientation; reverted
+    d.resolution.set_selected(1);
+    settle();
+    assert_eq!(d.draft.borrow().monitors[0].mode.refresh, 60000);
+    d.resolution.set_selected(0);
+    settle();
+    d.rate.set_selected(0);
+    d.orientation.set_selected(1);
+    settle();
+    d.apply.emit_clicked();
+    settle();
+    let sent = w.desktop.last("apply")["monitors"][0].clone();
+    assert_eq!((sent["refresh"].as_i64(), sent["transform"].as_str()), (Some(144000), Some("90")));
+    let ask = d.dialog.borrow().clone().unwrap();
+    ask.emit_by_name::<()>("response", &[&"revert"]);
+    settle();
+    w.desktop.last("revert");
+    assert_eq!((d.rate.selected(), d.orientation.selected()), (1, 0));
+
+    // refused by the compositor: said, and the draft stays
+    d.which.set_selected(1);
+    settle();
+    d.same_size.set_active(false);
+    settle();
+    d.which.set_selected(0);
+    settle();
+    d.scale.set_selected(0);
+    settle();
+    d.apply.emit_clicked();
+    settle();
+    assert!(d.changes.reveals_child() && d.dialog.borrow().is_none());
+    d.cancel.emit_clicked();
+    settle();
+
+    // primary, off (never the last), mirrored
+    d.primary.set_selected(1);
+    settle();
+    assert_eq!(d.draft.borrow().primary, "HDMI-A-1");
+    d.on.set_active(false);
+    settle();
+    assert!(!d.arrangement.is_visible() && !d.between.is_visible() && !d.resolution.is_visible());
+    d.which.set_selected(1);
+    settle();
+    assert!(d.on.is_active() && !d.on.is_sensitive());
+    d.cancel.emit_clicked();
+    settle();
+    d.mode.set_selected(1);
+    settle();
+    assert!(d.mode.is_visible() && !d.arrangement.is_visible() && !d.resolution.is_visible(), "a mirror follows the primary");
+    d.cancel.emit_clicked();
+    settle();
+    assert!(d.arrangement.is_visible() && d.resolution.is_visible());
+
+    // at once, without Apply
+    d.natural.set_active(false);
+    assert_eq!(w.desktop.last("set-natural-pointer"), json!({"enabled": false}));
+    assert!(!d.changed());
+
+    // one monitor: nothing about several
+    let mut one = monitors(json!({}), json!({}));
+    one["monitors"].as_array_mut().unwrap().pop();
+    *w.desktop.state.borrow_mut() = Some(one);
+    (win.panel("displays").refresh)();
+    settle();
+    assert!(d.monitor.is_visible() && !d.which.is_visible() && !d.on.is_visible() && !d.mode.is_visible() && !d.between.is_visible());
     win.window.close();
 }
 
@@ -717,10 +935,11 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 10] = [
+        let scenarios: [(&str, Scenario); 11] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
+            ("displays", displays),
             ("appearance", appearance),
             ("date & time, about", datetime_and_about),
             ("updates from a file", updates_from_file),

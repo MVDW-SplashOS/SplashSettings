@@ -7,6 +7,7 @@ desktop, so it doesn't use GNOME Settings.
 |-------|------|
 | Wi-Fi & Network | NetworkManager (`nmcli`) |
 | Bluetooth | BlueZ (`bluetoothctl`) |
+| Displays | the `splash-displays` Wayfire plugin of SplashShell, over Wayfire's IPC (`$WAYFIRE_SOCKET`) |
 | Sound | PipeWire / PulseAudio (`pactl`) |
 | Appearance | dark style and accent colour (`gsettings`) |
 | Date & Time | `timedatectl` |

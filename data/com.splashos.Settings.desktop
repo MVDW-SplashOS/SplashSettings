@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Settings
-Comment=Network, sound, appearance, system updates and more
+Comment=Network, displays, sound, appearance, system updates and more
 Exec=splash-settings
 Icon=preferences-system
 Terminal=false
 Categories=GTK;Settings;DesktopSettings;
-Keywords=wifi;network;bluetooth;sound;volume;dark;accent;time;timezone;update;upgrade;privacy;about;
+Keywords=wifi;network;bluetooth;display;monitor;screen;resolution;scale;sound;volume;dark;accent;time;timezone;update;upgrade;privacy;about;
 StartupNotify=true
 DBusActivatable=true

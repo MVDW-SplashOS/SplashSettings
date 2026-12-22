@@ -32,6 +32,8 @@ pub struct Config {
     pub cache: PathBuf,
     /// runs an action of another app (its settings' buttons)
     pub activate: panels::apps::Activate,
+    /// calls the compositor (the Displays panel)
+    pub wayfire: crate::wayfire::Call,
 }
 
 /// The real spawner: a worker thread runs the command, the main loop gets
@@ -67,7 +69,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
-        Config { sys, spawn, helper, curl, reboot, cache, activate: panels::apps::real_activate() }
+        Config { sys, spawn, helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real() }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {
@@ -163,7 +165,13 @@ pub fn run(cfg: impl Fn() -> Config + 'static) -> glib::ExitCode {
             std::process::exit(0);
         }
         Some(id) => {
-            app.connect_startup(move |app| app.activate_action("show-panel", Some(&id.to_variant())));
+            // not at startup: register() has been through that already
+            let id = RefCell::new(Some(id));
+            app.connect_activate(move |app| {
+                if let Some(id) = id.take() {
+                    app.activate_action("show-panel", Some(&id.to_variant()));
+                }
+            });
         }
         None => {}
     }

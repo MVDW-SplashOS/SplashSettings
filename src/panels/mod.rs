@@ -5,6 +5,7 @@ pub mod apps;
 pub mod appearance;
 pub mod bluetooth;
 pub mod datetime;
+pub mod displays;
 pub mod network;
 pub mod privacy;
 pub mod sound;
@@ -46,6 +47,7 @@ pub const APP_PREFIX: &str = "app/";
 pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let net = network::Network::new(cfg, window);
     let bt = bluetooth::Bluetooth::new(cfg);
+    let displays = displays::Displays::new(cfg, window);
     let snd = sound::Sound::new(cfg);
     let look = appearance::Appearance::new(cfg);
     let time = datetime::DateTime::new(cfg);
@@ -55,6 +57,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let mut all = vec![
         panel("network", "Wi-Fi & Network", "network-wireless-symbolic", net.page.clone(), net, network::Network::refresh),
         panel("bluetooth", "Bluetooth", "bluetooth-active-symbolic", bt.page.clone(), bt, bluetooth::Bluetooth::refresh),
+        panel("displays", "Displays", "video-display-symbolic", displays.page.clone(), displays, displays::Displays::refresh),
         panel("sound", "Sound", "audio-volume-high-symbolic", snd.page.clone(), snd, sound::Sound::refresh),
         panel("appearance", "Appearance", "applications-graphics-symbolic", look.page.clone(), look, appearance::Appearance::refresh),
         panel("datetime", "Date & Time", "preferences-system-time-symbolic", time.page.clone(), time, datetime::DateTime::refresh),

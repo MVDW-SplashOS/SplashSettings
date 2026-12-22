@@ -15,7 +15,11 @@ pub struct Node {
     pub mute: bool,
 }
 
-/// `pactl -f json list sinks|sources` (monitor sources left out)
+/// What PipeWire offers as "Dummy Output" when there is no sound card.
+const DUMMY: &str = "auto_null";
+
+/// `pactl -f json list sinks|sources` (monitor sources and the dummy output
+/// left out)
 pub fn parse_nodes(json: &str) -> Vec<Node> {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     v.as_array()
@@ -24,7 +28,7 @@ pub fn parse_nodes(json: &str) -> Vec<Node> {
         .iter()
         .filter(|n| n.get("monitor_of_sink").and_then(|m| m.as_str()).is_none_or(|m| m == "n/a"))
         .filter_map(|n| {
-            let name = n.get("name")?.as_str()?.to_string();
+            let name = n.get("name")?.as_str().filter(|n| *n != DUMMY)?.to_string();
             let volume = n
                 .get("volume")
                 .and_then(|v| v.as_object())
@@ -148,7 +152,7 @@ impl Sound {
             side.mute.set_sensitive(node.is_some());
             side.volume.set_value(node.as_ref().map(|n| n.volume as f64).unwrap_or(0.0));
             side.mute.set_active(node.as_ref().is_some_and(|n| n.mute));
-            side.group.set_description(nodes.is_empty().then_some("No devices"));
+            side.group.set_description(nodes.is_empty().then_some(if side.kind == "sink" { "No sound card or other output was found, so nothing can be heard." } else { "No devices" }));
             *side.nodes.borrow_mut() = nodes;
         }
         self.syncing.set(false);
@@ -167,6 +171,7 @@ mod tests {
           {"name": "hdmi", "mute": true, "volume": {}},
           {"name": "alsa_output.pci.monitor", "description": "Monitor of Speakers", "monitor_of_sink": "alsa_output.pci"},
           {"name": "mic", "description": "Microphone", "monitor_of_sink": "n/a", "volume": {"mono": {"value_percent": "x"}}},
+          {"name": "auto_null", "description": "Dummy Output"},
           {"description": "nameless"}
         ]"#;
         let n = parse_nodes(json);
