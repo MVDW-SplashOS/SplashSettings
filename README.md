@@ -17,6 +17,13 @@ desktop, so it doesn't use GNOME Settings.
 | About | `hostnamectl`, `/proc` |
 | Apps | the settings other apps declare (below) |
 
+The **Advanced Settings** switch below the sidebar changes the view
+(`src/advanced.rs`; off at first, kept in
+`~/.config/splashos/settings/com.splashos.Settings.json`). Off, Devices is a
+short list in plain words, and the refresh rate, variable refresh rate and
+pointer movement (Displays), the kernel (About) and installing from a file
+(System Update) are not shown. Hidden options keep their values.
+
 ## Settings of apps
 
 An app (a Flatpak too) declares its settings in

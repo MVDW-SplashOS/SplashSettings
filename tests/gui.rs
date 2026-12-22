@@ -148,7 +148,10 @@ fn world(name: &str) -> World {
     let desktop: Rc<Desktop> = Rc::default();
     let d = desktop.clone();
     let wayfire: splash_settings::wayfire::Call = Rc::new(move |method, data| d.call(method, data));
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, devices: vec!["devices".into()], root: tmp.path("root") });
+    let advanced = splash_settings::advanced::Advanced::load(&tmp.path("home/settings.json"));
+    // everything, for the pages; "simple" is the other view
+    advanced.set(true);
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, advanced, devices: vec!["devices".into()], root: tmp.path("root") });
     World { sys, slow, cfg, tmp, actions, desktop }
 }
 
@@ -522,6 +525,19 @@ fn displays(app: &adw::Application) {
     assert_eq!(w.desktop.last("set-natural-pointer"), json!({"enabled": false}));
     assert!(!d.changed());
 
+    // the simple view leaves the technical ones out, and a change alone
+    d.scale.set_selected(0);
+    settle();
+    let changed = d.draft.borrow().clone();
+    w.cfg.advanced.set(false);
+    settle();
+    assert!(!d.rate.is_visible() && !d.vrr.is_visible() && !d.natural.is_visible());
+    assert!(d.resolution.is_visible() && d.size.is_visible() && d.same_size.is_visible());
+    assert!(*d.draft.borrow() == changed && d.changes.reveals_child());
+    w.cfg.advanced.set(true);
+    d.cancel.emit_clicked();
+    settle();
+
     // one monitor: nothing about several
     let mut one = monitors(json!({}), json!({}));
     one["monitors"].as_array_mut().unwrap().pop();
@@ -587,6 +603,39 @@ fn devices(app: &adw::Application) {
     let before = d.rows.borrow().len();
     fixture::usb(&w.cfg.root, "1-5", ("04b8", "0005"), ["EPSON", "Printer", "1"], &[("07", "01", "02")]);
     spin("noticed", || d.rows.borrow().len() == before + 1);
+    win.window.close();
+}
+
+fn simple(app: &adw::Application) {
+    let w = world("simple");
+    fixture::computer(&w.cfg.root);
+    w.sys.on("udevadm info --export-db", Out::ok(fixture::UDEV));
+    w.cfg.advanced.set(false);
+    let win = open(app, &w, "devices");
+    assert!(!win.advanced.is_active());
+    let d = win.panel("devices").get::<Devices>();
+    let shown = || d.rows.borrow().iter().map(|r| r.row.title().to_string()).collect::<Vec<_>>();
+    assert_eq!(shown(), ["Built-in Sound", "HD Webcam Microphone", "Headset", "Monitor Sound", "HD Webcam", "802.11n NIC"]);
+    assert_eq!(d.groups.borrow().len(), 1);
+    let mic = d.rows.borrow()[1].row.clone();
+    assert_eq!(mic.subtitle().as_deref(), Some("The microphone in the camera"));
+    assert!(d.rows.borrow()[5].row.subtitle().unwrap().contains("no driver"));
+    assert!(!mic.is_activatable(), "no details");
+    assert!(!win.panel("about").get::<About>().kernel.is_visible());
+    assert!(!win.panel("updates").get::<Updates>().file_group.is_visible());
+
+    // what is off is always there
+    fixture::put(&w.cfg.root, "sys/class/input/input0", &[("inhibited", "1")]);
+    (win.panel("devices").refresh)();
+    assert!(shown().contains(&"AT Keyboard".to_string()));
+
+    // the other view, at once and remembered
+    win.advanced.set_active(true);
+    settle();
+    assert!(d.groups.borrow().len() == 6 && d.rows.borrow()[0].row.is_activatable());
+    assert!(shown().contains(&"GP107GL <HDMI> & Audio".to_string()));
+    assert!(win.panel("about").get::<About>().kernel.is_visible() && win.panel("updates").get::<Updates>().file_group.is_visible());
+    assert!(splash_settings::advanced::Advanced::load(&w.tmp.path("home/settings.json")).on());
     win.window.close();
 }
 
@@ -1012,12 +1061,13 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 12] = [
+        let scenarios: [(&str, Scenario); 13] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
             ("displays", displays),
             ("devices", devices),
+            ("simple view", simple),
             ("appearance", appearance),
             ("date & time, about", datetime_and_about),
             ("updates from a file", updates_from_file),

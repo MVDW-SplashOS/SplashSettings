@@ -58,6 +58,7 @@ pub struct Updates {
     pub progress: gtk::ProgressBar,
     pub notes: gtk::Label,
     pub from_file: gtk::Button,
+    pub file_group: adw::PreferencesGroup,
     pub phase: RefCell<Phase>,
     pub status: RefCell<Status>,
     download: RefCell<Option<gio::Subprocess>>,
@@ -92,6 +93,7 @@ impl Updates {
         file_group.add(&file_row);
         content.add(&sys_group);
         content.add(&up);
+        cfg.advanced.only(&file_group);
         content.add(&file_group);
         let page = gui::page("System Update", &content, Some(banner.upcast_ref()));
 
@@ -108,6 +110,7 @@ impl Updates {
             progress,
             notes,
             from_file,
+            file_group,
             phase: RefCell::new(Phase::Loading),
             status: RefCell::new(Status::default()),
             download: RefCell::new(None),

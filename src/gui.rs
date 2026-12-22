@@ -34,6 +34,8 @@ pub struct Config {
     pub activate: panels::apps::Activate,
     /// calls the compositor (the Displays panel)
     pub wayfire: crate::wayfire::Call,
+    /// simple or advanced view
+    pub advanced: crate::advanced::Advanced,
     /// the root helper of the Devices panel
     pub devices: Vec<String>,
     /// where /sys, /proc and /var are ("/")
@@ -74,7 +76,8 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
-        Config { sys, spawn, helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), devices, root: "/".into() }
+        let advanced = crate::advanced::Advanced::from_sys(&*sys);
+        Config { sys, spawn, helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), advanced, devices, root: "/".into() }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {
@@ -93,6 +96,7 @@ pub struct Window {
     pub window: adw::ApplicationWindow,
     pub split: adw::NavigationSplitView,
     pub sidebar: gtk::ListBox,
+    pub advanced: gtk::Switch,
     pub panels: Vec<Panel>,
 }
 
@@ -231,6 +235,14 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
     side_view.add_top_bar(&side_header);
     let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&sidebar).build();
     side_view.set_content(Some(&scroller));
+    let advanced = gtk::Switch::builder().active(cfg.advanced.on()).valign(gtk::Align::Center).build();
+    let label = gtk::Label::builder().label("_Advanced Settings").use_underline(true).mnemonic_widget(&advanced).hexpand(true).xalign(0.0).build();
+    let bar = gtk::Box::builder().spacing(12).margin_top(12).margin_bottom(12).margin_start(18).margin_end(18).build();
+    bar.append(&label);
+    bar.append(&advanced);
+    side_view.add_bottom_bar(&bar);
+    let c = cfg.clone();
+    advanced.connect_active_notify(move |s| c.advanced.set(s.is_active()));
 
     let split = adw::NavigationSplitView::new();
     split.set_sidebar(Some(&adw::NavigationPage::new(&side_view, "Settings")));
@@ -244,7 +256,7 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
     bp.add_setter(&split, "collapsed", Some(&true.to_value()));
     window.add_breakpoint(bp);
 
-    let w = Rc::new(Window { window, split, sidebar, panels });
+    let w = Rc::new(Window { window, split, sidebar, advanced, panels });
     let weak = Rc::downgrade(&w);
     w.sidebar.connect_row_selected(move |_, row| {
         let (Some(w), Some(row)) = (weak.upgrade(), row) else { return };

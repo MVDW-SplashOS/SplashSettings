@@ -49,6 +49,7 @@ impl About {
         for r in [&os, &kernel, &cpu, &ram, &disk] {
             system.add(r);
         }
+        cfg.advanced.only(&kernel);
         content.add(&top);
         content.add(&g);
         content.add(&system);

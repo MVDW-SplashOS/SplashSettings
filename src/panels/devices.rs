@@ -23,12 +23,14 @@ pub struct Devices {
     me: Weak<Devices>,
     pub page: adw::NavigationPage,
     content: adw::PreferencesPage,
-    pub groups: RefCell<Vec<(Category, adw::PreferencesGroup)>>,
+    pub groups: RefCell<Vec<(Option<Category>, adw::PreferencesGroup)>>,
     pub rows: RefCell<Vec<Row>>,
     pub dialog: RefCell<Option<adw::Dialog>>,
     pub confirm: RefCell<Option<adw::AlertDialog>>,
     /// the helper is at work: the switches wait
     busy: Cell<bool>,
+    /// the view the rows are for
+    advanced: Cell<bool>,
     /// the switches are being set from the system, not by the user
     syncing: Cell<bool>,
     /// names of what is plugged in, to notice a change
@@ -38,7 +40,6 @@ pub struct Devices {
 impl Devices {
     pub fn new(cfg: &Rc<Config>) -> Rc<Devices> {
         let content = adw::PreferencesPage::new();
-        content.set_description("Devices that are off are not used by the system or any app, also after a restart.");
         let page = gui::page("Devices", &content, None);
         let d = Rc::new_cyclic(|me| Devices {
             cfg: cfg.clone(),
@@ -50,8 +51,21 @@ impl Devices {
             dialog: RefCell::default(),
             confirm: RefCell::default(),
             busy: Cell::new(false),
+            advanced: Cell::new(false),
             syncing: Cell::new(false),
             plugged: RefCell::default(),
+        });
+        let me = d.me.clone();
+        cfg.advanced.follow(move |on| {
+            let Some(d) = me.upgrade() else { return };
+            d.content.set_description(if on {
+                "Devices that are off are not used by the system or any app, also after a restart."
+            } else {
+                "Switch off what you do not use. The advanced settings show every device."
+            });
+            if d.page.is_mapped() {
+                d.refresh();
+            }
         });
         let me = d.me.clone();
         glib::timeout_add_seconds_local(LOOK, move || {
@@ -74,22 +88,31 @@ impl Devices {
     pub fn refresh(&self) {
         *self.plugged.borrow_mut() = self.plugged();
         let devices = Model::new(&*self.cfg.sys, &self.cfg.root).scan();
+        let advanced = self.cfg.advanced.on();
+        // simple: what everybody knows, and what is off, to get it back
+        let mut devices: Vec<Device> = devices.into_iter().filter(|d| advanced || !d.enabled || (d.plain.is_some() && d.locked.is_none())).collect();
+        if !advanced {
+            devices.sort_by_key(|d| (d.category, d.plain.as_ref().map_or(&d.name, |p| &p.0).to_lowercase()));
+        }
         // the same devices: keep the rows (and the keyboard focus)
         let same = {
             let rows = self.rows.borrow();
-            rows.len() == devices.len() && rows.iter().zip(&devices).all(|(r, d)| r.device.key == d.key && r.device.category == d.category)
+            self.advanced.get() == advanced && rows.len() == devices.len() && rows.iter().zip(&devices).all(|(r, d)| r.device.key == d.key && r.device.category == d.category)
         };
         if !same {
+            self.advanced.set(advanced);
             for (_, g) in self.groups.borrow_mut().drain(..) {
                 self.content.remove(&g);
             }
             self.rows.borrow_mut().clear();
-            for category in Category::ALL {
-                let mut of_it = devices.iter().filter(|d| d.category == category).peekable();
+            // simple: one short list
+            let lists: &[Option<Category>] = if advanced { &Category::ALL.map(Some) } else { &[None] };
+            for &category in lists {
+                let mut of_it = devices.iter().filter(|d| category.is_none_or(|c| d.category == c)).peekable();
                 if of_it.peek().is_none() {
                     continue;
                 }
-                let group = gui::group(category.title(), "");
+                let group = gui::group(category.map(Category::title).unwrap_or(""), "");
                 for d in of_it {
                     let row = self.row(d);
                     group.add(&row.row);
@@ -106,12 +129,14 @@ impl Devices {
     }
 
     fn row(&self, d: &Device) -> Row {
-        let row = adw::ActionRow::builder().activatable(true).use_markup(false).title_lines(1).build();
+        let row = adw::ActionRow::builder().activatable(self.advanced.get()).use_markup(false).title_lines(1).build();
         row.add_prefix(&gtk::Image::from_icon_name(d.category.icon()));
         let switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
-        switch.update_property(&[gtk::accessible::Property::Label(&format!("Use {}", d.name))]);
+        switch.update_property(&[gtk::accessible::Property::Label(&format!("Use {}", self.words(d).0))]);
         row.add_suffix(&switch);
-        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        if self.advanced.get() {
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        }
         let (me, key) = (self.me.clone(), d.key.clone());
         row.connect_activated(move |_| {
             if let Some(d) = me.upgrade() {
@@ -129,14 +154,20 @@ impl Devices {
         Row { device: d.clone(), row, switch }
     }
 
+    /// Name and explanation, as the view has them.
+    fn words(&self, d: &Device) -> (String, String) {
+        d.plain.clone().filter(|_| !self.advanced.get()).unwrap_or_else(|| (d.name.clone(), d.maker.clone()))
+    }
+
     fn show(&self, r: &Row) {
         let d = &r.device;
-        r.row.set_title(&d.name);
+        let (name, about) = self.words(d);
+        r.row.set_title(&name);
         r.row.set_subtitle(&match (&d.locked, d.enabled) {
             (_, false) => "Off".to_string(),
             (Some(why), _) => format!("Cannot be switched off: {}{}", why[..1].to_lowercase(), &why[1..]),
-            _ if d.driver.is_empty() && !d.key.starts_with("input:") => "No driver for it".to_string(),
-            _ => d.maker.clone(),
+            _ if d.driver.is_empty() && !d.key.starts_with("input:") => (if self.advanced.get() { "No driver for it" } else { "Does not work: SplashOS has no driver for it" }).to_string(),
+            _ => about,
         });
         self.syncing.set(true);
         r.switch.set_state(d.enabled);
@@ -154,7 +185,7 @@ impl Devices {
         let Some(device) = self.device(key).filter(|d| !on && d.category == Category::Input) else {
             return self.switch(key, on);
         };
-        let dialog = adw::AlertDialog::new(Some("Switch Off This Input Device?"), Some(&format!("“{}” will not work until it is switched on again here, with another keyboard or mouse.", device.name)));
+        let dialog = adw::AlertDialog::new(Some("Switch Off This Input Device?"), Some(&format!("“{}” will not work until it is switched on again here, with another keyboard or mouse.", self.words(&device).0)));
         dialog.add_responses(&[("cancel", "Cancel"), ("off", "Switch Off")]);
         dialog.set_response_appearance("off", adw::ResponseAppearance::Destructive);
         dialog.set_close_response("cancel");

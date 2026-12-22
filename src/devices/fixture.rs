@@ -37,6 +37,11 @@ pub fn usb(root: &Path, port: &str, ids: (&str, &str), text: [&str; 3], interfac
         let i = format!("{dir}/{port}:1.{n}");
         put(root, &i, &[("bInterfaceClass", class), ("bInterfaceSubClass", subclass), ("bInterfaceProtocol", protocol), ("bInterfaceNumber", &format!("{n:02}")), ("authorized", "1")]);
         link(root, &i, &format!("sys/bus/usb/devices/{port}:1.{n}"));
+        // vendor specific: no driver
+        if *class != "ff" {
+            put(root, "sys/bus/usb/drivers/some", &[]);
+            link(root, "sys/bus/usb/drivers/some", &format!("{i}/driver"));
+        }
     }
 }
 

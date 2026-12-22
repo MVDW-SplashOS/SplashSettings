@@ -119,6 +119,9 @@ pub struct Device {
     /// vendor:product
     pub ids: String,
     pub enabled: bool,
+    /// name and explanation in plain words, for the simple view; None: only
+    /// for those who know what it is
+    pub plain: Option<(String, String)>,
     /// why it cannot be switched off
     pub locked: Option<String>,
     /// what is written to in /sys (USB: its interfaces)
@@ -258,6 +261,10 @@ impl<'a> Devices<'a> {
         for d in all.iter_mut().filter(|d| d.category == Category::Input && d.enabled && inputs < 2) {
             d.locked = Some("The only one there is".into());
         }
+        let plain: Vec<_> = all.iter().map(|d| self.plain(d, &all)).collect();
+        for (d, p) in all.iter_mut().zip(plain) {
+            d.plain = p;
+        }
         all.sort_by(|a, b| (a.category, a.name.to_lowercase(), &a.key).cmp(&(b.category, b.name.to_lowercase(), &b.key)));
         all
     }
@@ -280,6 +287,7 @@ impl<'a> Devices<'a> {
             location: format!("PCI {slot}"),
             ids,
             enabled: read(&dir.join("driver_override")) != NO_DRIVER,
+            plain: None,
             locked,
             nodes: vec![dir.into()],
         })
@@ -337,6 +345,7 @@ impl<'a> Devices<'a> {
             location: format!("USB {port}"),
             ids: format!("{}:{}", read(&dir.join("idVendor")), read(&dir.join("idProduct"))),
             enabled: nodes.iter().any(|n| read(&n.join("authorized")) != "0"),
+            plain: None,
             locked: nodes.iter().find_map(|n| self.in_use(n)),
             nodes,
         };
@@ -370,9 +379,36 @@ impl<'a> Devices<'a> {
             location: phys,
             ids: format!("{}:{}", read(&dir.join("id/vendor")), read(&dir.join("id/product"))),
             enabled: read(&dir.join("inhibited")) != "1",
+            plain: None,
             locked: None,
             nodes: vec![dir.into()],
         })
+    }
+
+    fn plain(&self, d: &Device, all: &[Device]) -> Option<(String, String)> {
+        let two = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        let pci = d.key.starts_with("pci:");
+        // the same card or USB device
+        let same = |c: Category| {
+            let part = |d: &Device| d.location.split('.').next().unwrap_or("").to_string() + if pci { "" } else { &d.location };
+            all.iter().any(|o| o.category == c && part(o) == part(d))
+        };
+        match d.category {
+            // Intel's graphics up to Broadwell have theirs at 00:03.0
+            Category::Sound if pci && (same(Category::Display) || (d.ids.starts_with("8086:") && d.location.ends_with("0000:00:03.0"))) => two("Monitor Sound", "Speakers in or on a monitor (HDMI, DisplayPort)"),
+            Category::Sound if pci => two("Built-in Sound", "Speakers, headphones and microphone of this computer"),
+            Category::Sound if same(Category::Camera) => two(&format!("{} Microphone", d.name), "The microphone in the camera"),
+            Category::Sound => two(&d.name, "Headset, speakers or microphone"),
+            Category::Camera => two(&d.name, "Camera"),
+            Category::Network if pci && hex(&d.nodes[0].join("class")) >> 8 == 0x0200 => two("Wired Network", &d.maker),
+            Category::Network if pci => two("Wi-Fi", &d.maker),
+            Category::Network => two(&d.name, "Network adapter"),
+            Category::Bluetooth => two("Bluetooth", &d.maker),
+            Category::Printer => two(&d.name, "Printer"),
+            Category::Input if d.maker.starts_with("Touchpad") => two("Touchpad", "Built in"),
+            Category::Input if d.maker.starts_with("Touchscreen") => two("Touchscreen", "Built in"),
+            _ => None,
+        }
     }
 
     fn input_key(dir: &Path) -> String {

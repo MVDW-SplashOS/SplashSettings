@@ -295,6 +295,12 @@ impl Displays {
         });
 
         let me = self.me.clone();
+        self.cfg.advanced.follow(move |_| {
+            if let Some(d) = me.upgrade() {
+                d.show();
+            }
+        });
+        let me = self.me.clone();
         self.which.connect_selected_notify(move |r| {
             let Some(d) = me.upgrade() else { return };
             if !d.syncing.get() && (r.selected() as usize) < d.draft.borrow().monitors.len() {
@@ -518,6 +524,7 @@ impl Displays {
     fn show(&self) {
         self.syncing.set(true);
         let d = self.draft.borrow();
+        let advanced = self.cfg.advanced.on();
         let (known, several) = (!d.monitors.is_empty(), d.monitors.len() > 1);
         let on = d.enabled();
         for (w, visible) in [
@@ -547,10 +554,11 @@ impl Displays {
             self.on.set_sensitive(!(m.enabled && on.len() == 1));
             // a mirror shows what the primary shows
             let follows = d.mirror && m.connector != d.primary;
-            for w in [self.orientation.upcast_ref::<gtk::Widget>(), self.resolution.upcast_ref(), self.rate.upcast_ref(), self.scale.upcast_ref()] {
+            for w in [self.orientation.upcast_ref::<gtk::Widget>(), self.resolution.upcast_ref(), self.scale.upcast_ref()] {
                 w.set_visible(m.enabled && !follows);
             }
-            self.vrr.set_visible(m.enabled && !follows && m.vrr_supported);
+            self.rate.set_visible(advanced && m.enabled && !follows);
+            self.vrr.set_visible(advanced && m.enabled && !follows && m.vrr_supported);
             let orientation = ORIENTATIONS.iter().position(|(t, _)| *t == m.transform);
             choices(&self.orientation, &ORIENTATIONS.map(|(_, n)| n.to_string()), orientation);
             let resolutions = model::resolutions(m);
@@ -592,6 +600,7 @@ impl Displays {
             self.inches.set_visible(chosen == SIZES.len() + 1);
             self.inches.set_value(m.diagonal());
             self.same_size.set_active(d.match_scale);
+            self.natural.set_visible(advanced);
             self.natural.set_active(d.natural_pointer);
         }
         drop(d);
