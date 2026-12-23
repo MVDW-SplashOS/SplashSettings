@@ -5,8 +5,8 @@
   <vendor>SplashOS</vendor>
   <vendor_url>https://splashos.com</vendor_url>
   <action id="com.splashos.devices">
-    <description>Switch devices on and off</description>
-    <message>Authentication is required to switch a device on or off</message>
+    <description>Change devices and drivers</description>
+    <message>Authentication is required to change a device or its driver</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>

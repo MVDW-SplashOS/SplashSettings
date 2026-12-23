@@ -1,9 +1,10 @@
 [Unit]
-Description=Switch off the devices that are off in Settings
+Description=Devices that are off and drivers that were chosen in Settings
 RequiresMountsFor=/var/lib/splashos
 After=systemd-udev-trigger.service local-fs.target
 Before=greetd.service display-manager.service
-ConditionPathExists=/var/lib/splashos/devices/disabled
+ConditionPathExists=|/var/lib/splashos/devices/disabled
+ConditionPathExists=|/var/lib/splashos/devices/drivers
 
 [Service]
 Type=oneshot

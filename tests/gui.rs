@@ -12,6 +12,7 @@ use splash_settings::gui::{self, Config, Spawn, Window};
 use splash_settings::panels::apps::{AppPanel, Row};
 use serde_json::{json, Value};
 use splash_settings::panels::devices::Devices;
+use splash_settings::panels::drivers::Drivers;
 use splash_settings::panels::displays::{Displays, SIZES};
 use splash_settings::panels::{accounts::Accounts, appearance::Appearance, bluetooth::Bluetooth, datetime::DateTime, network::Network, sound::Sound, updates::Phase, updates::Updates, about::About, privacy::Privacy};
 use splash_settings::sys::{FakeSys, Out, Sys};
@@ -603,6 +604,62 @@ fn devices(app: &adw::Application) {
     let before = d.rows.borrow().len();
     fixture::usb(&w.cfg.root, "1-5", ("04b8", "0005"), ["EPSON", "Printer", "1"], &[("07", "01", "02")]);
     spin("noticed", || d.rows.borrow().len() == before + 1);
+    win.window.close();
+}
+
+fn drivers(app: &adw::Application) {
+    let w = world("drivers");
+    fixture::computer(&w.cfg.root);
+    const CARD: &str = "pci:8086:1c20:0000:00:1b.0";
+    fixture::put(&w.cfg.root, "sys/bus/pci/devices/0000:00:1b.0", &[("modalias", "pci:card")]);
+    w.sys.on("udevadm info --export-db", Out::ok(fixture::UDEV));
+    w.sys.on("modprobe -R pci:card", Out::ok("snd_sof_pci\nsnd_hda_intel\n"));
+    w.sys.on("modinfo -- snd_sof_pci", Out::ok("description:    SOF <new>\n"));
+    let win = open(app, &w, "drivers");
+    let d = win.panel("drivers").get::<Drivers>();
+    let row = |key: &str| d.rows.borrow().iter().find(|r| r.driven.device.key.starts_with(key)).unwrap_or_else(|| panic!("no {key}")).row.clone();
+    // the Wi-Fi stick has no driver: first, and counted
+    assert_eq!(d.summary.title(), "One device needs attention");
+    assert!(d.summary.subtitle().unwrap().contains("newer version"));
+    assert_eq!(d.groups.borrow()[0].title(), "Needs Attention");
+    assert!(row("usb:0bda").subtitle().unwrap().contains("no driver"));
+    assert_eq!(row(CARD).subtitle().as_deref(), Some("snd_hda_intel"));
+
+    // another driver, refused, then done
+    adw::prelude::ActionRowExt::activate(&row(CARD));
+    let t = d.details.borrow().clone().expect("open");
+    assert!(t.choice.is_visible() && t.choice.is_sensitive() && t.technical.is_visible());
+    assert_eq!((t.choice.selected(), t.status.subtitle().as_deref()), (0, Some("Works")));
+    assert!(w.slow.calls.borrow().is_empty(), "showing changes nothing");
+    w.slow.once("devices driver", Out::fail("snd_sof_pci does not work with this device\n"));
+    t.choice.set_selected(1);
+    assert!(w.slow.ran(&format!("devices driver {CARD} snd_sof_pci")) && !t.choice.is_sensitive());
+    spin("refused", || t.choice.is_sensitive());
+    assert_eq!(t.choice.selected(), 0, "the system's word");
+    fixture::put(&w.cfg.root, "var/lib/splashos/devices", &[("drivers", &format!("{CARD}\tsnd_sof_pci\n"))]);
+    t.choice.set_selected(1);
+    spin("changed", || t.choice.is_sensitive());
+    assert_eq!(t.choice.selected(), 1);
+    // the fixture's kernel still has the old one
+    assert!(t.status.subtitle().unwrap().contains("another driver took over"));
+    adw::prelude::ActionRowExt::activate(&t.restart);
+    assert!(w.slow.ran(&format!("devices restart {CARD}")));
+    spin("restarted", || t.restart.is_sensitive());
+    t.dialog.force_close();
+    spin("closed", || d.details.borrow().is_none());
+
+    // the graphics card keeps its driver
+    adw::prelude::ActionRowExt::activate(&row("pci:10de:1c82"));
+    let t = d.details.borrow().clone().expect("open");
+    assert!(!t.restart.is_sensitive() && !t.choice.is_visible());
+    t.dialog.force_close();
+
+    // simple: the names everybody knows
+    let many = d.rows.borrow().len();
+    win.advanced.set_active(false);
+    settle();
+    assert!(d.rows.borrow().len() < many && d.groups.borrow().len() == 2);
+    assert_eq!(row(CARD).title(), "Built-in Sound");
     win.window.close();
 }
 
@@ -1241,12 +1298,13 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 16] = [
+        let scenarios: [(&str, Scenario); 17] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
             ("displays", displays),
             ("devices", devices),
+            ("drivers", drivers),
             ("simple view", simple),
             ("appearance", appearance),
             ("date & time, about", datetime_and_about),

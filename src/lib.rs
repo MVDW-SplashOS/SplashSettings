@@ -5,6 +5,7 @@ pub mod advanced;
 pub mod appsettings;
 pub mod devices;
 pub mod displays;
+pub mod drivers;
 pub mod helper;
 pub mod osrelease;
 pub mod sys;

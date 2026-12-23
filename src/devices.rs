@@ -6,7 +6,9 @@
 //! splash-devices enable KEY      and on again
 //! splash-devices apply [DEVPATH] switch off what is remembered as off: all
 //!                                (at boot), or one device (udev, when it
-//!                                appears)
+//!                                appears); at boot also the chosen drivers
+//! splash-devices driver KEY MODULE   use this driver (src/drivers.rs)
+//! splash-devices restart KEY         stop its driver and start it again
 //! ```
 //!
 //! A USB device is listed once for each thing it does: a webcam is a camera
@@ -26,14 +28,14 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: splash-devices disable KEY | enable KEY | apply [DEVPATH]";
+pub const USAGE: &str = "usage: splash-devices disable KEY | enable KEY | driver KEY MODULE|automatic | restart KEY | apply [DEVPATH]";
 /// below /var: kept on the data partition
 pub const STORE: &str = "var/lib/splashos/devices/disabled";
 /// the "driver" of a PCI device that is off: there is none of this name
 const NO_DRIVER: &str = "splashos-disabled";
 const ALL_ON: &str = "splashos.devices=all";
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Category {
@@ -125,7 +127,7 @@ pub struct Device {
     /// why it cannot be switched off
     pub locked: Option<String>,
     /// what is written to in /sys (USB: its interfaces)
-    nodes: Vec<PathBuf>,
+    pub(crate) nodes: Vec<PathBuf>,
 }
 
 /// A line of [`STORE`].
@@ -137,20 +139,20 @@ struct Off {
 }
 
 pub struct Devices<'a> {
-    sys: &'a dyn Sys,
+    pub(crate) sys: &'a dyn Sys,
     /// "/" (tests: a tree of their own)
     root: PathBuf,
 }
 
-fn read(path: &Path) -> String {
+pub(crate) fn read(path: &Path) -> String {
     std::fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
-fn hex(path: &Path) -> u32 {
+pub(crate) fn hex(path: &Path) -> u32 {
     u32::from_str_radix(read(path).trim_start_matches("0x"), 16).unwrap_or(0)
 }
 
-fn write(path: &Path, value: &str) -> R<()> {
+pub(crate) fn write(path: &Path, value: &str) -> R<()> {
     // not std::fs::write: an attribute must never be created
     std::fs::OpenOptions::new().write(true).truncate(true).open(path).and_then(|mut f| f.write_all(value.as_bytes())).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -161,12 +163,12 @@ fn list(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// Directories called `name` below `dir` (not through links).
-fn below(dir: &Path, name: &str, depth: u32) -> Vec<PathBuf> {
+pub(crate) fn below(dir: &Path, name: &str, depth: u32) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for p in list(dir) {
         if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -181,7 +183,7 @@ fn below(dir: &Path, name: &str, depth: u32) -> Vec<PathBuf> {
     found
 }
 
-fn driver(dir: &Path) -> String {
+pub(crate) fn driver(dir: &Path) -> String {
     std::fs::canonicalize(dir.join("driver")).map(|d| file_name(&d)).unwrap_or_default()
 }
 
@@ -195,7 +197,7 @@ impl<'a> Devices<'a> {
         Devices { sys, root: root.into() }
     }
 
-    fn at(&self, path: &str) -> PathBuf {
+    pub(crate) fn at(&self, path: &str) -> PathBuf {
         self.root.join(path)
     }
 
@@ -441,7 +443,7 @@ impl<'a> Devices<'a> {
 
     // ---- switching ---------------------------------------------------------
 
-    fn find(&self, key: &str) -> R<Device> {
+    pub(crate) fn find(&self, key: &str) -> R<Device> {
         self.scan().into_iter().find(|d| d.key == key).ok_or_else(|| "The device is not connected".to_string())
     }
 
@@ -479,7 +481,7 @@ impl<'a> Devices<'a> {
             // a driver that fails is not this one's fault
             let _ = write(&self.at(&format!("sys/bus/{bus}/drivers_probe")), &file_name(n));
         }
-        Ok(())
+        d.nodes.iter().filter(|_| bus == "pci").try_for_each(|n| self.apply_choice(n, key))
     }
 
     fn switch_off(&self, node: &Path) -> R<()> {
@@ -501,7 +503,7 @@ impl<'a> Devices<'a> {
     /// not written yet while its rules run.
     pub fn apply(&self, devpath: Option<&str>) -> R<()> {
         let off = self.off();
-        if off.is_empty() || read(&self.at("proc/cmdline")).split_whitespace().any(|w| w == ALL_ON) {
+        if (off.is_empty() && !self.has_choices()) || read(&self.at("proc/cmdline")).split_whitespace().any(|w| w == ALL_ON) {
             return Ok(());
         }
         let dirs = match devpath {
@@ -510,10 +512,20 @@ impl<'a> Devices<'a> {
             None => ["bus/pci/devices", "bus/usb/devices", "class/input"].iter().flat_map(|d| list(&self.at("sys").join(d))).collect(),
         };
         let mut failed = Vec::new();
-        for dir in dirs.iter().filter(|d| self.is_off(d, &off)) {
-            failed.extend(self.switch_off(dir).err());
+        for dir in &dirs {
+            let done = match Self::pci_key(dir) {
+                _ if self.is_off(dir, &off) => self.switch_off(dir),
+                // not from udev: this waits for udev
+                Some(key) if devpath.is_none() => self.apply_choice(dir, &key),
+                _ => Ok(()),
+            };
+            failed.extend(done.err());
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
+
+    fn pci_key(dir: &Path) -> Option<String> {
+        dir.join("driver_override").exists().then(|| format!("pci:{:04x}:{:04x}:{}", hex(&dir.join("vendor")), hex(&dir.join("device")), file_name(dir)))
     }
 
     fn is_off(&self, dir: &Path, off: &[Off]) -> bool {
@@ -523,8 +535,8 @@ impl<'a> Devices<'a> {
             let (base, number) = (format!("{}:", Self::usb_key(&device)), read(&dir.join("bInterfaceNumber")));
             return off.iter().any(|o| o.key.starts_with(&base) && o.interfaces.contains(&number));
         }
-        let key = if dir.join("driver_override").exists() {
-            format!("pci:{:04x}:{:04x}:{}", hex(&dir.join("vendor")), hex(&dir.join("device")), file_name(dir))
+        let key = if let Some(key) = Self::pci_key(dir) {
+            key
         } else if dir.join("inhibited").exists() {
             Self::input_key(dir)
         } else {
@@ -540,6 +552,8 @@ pub fn run(d: &Devices, args: &[String], err: &mut dyn Write) -> i32 {
     let done = match args[..] {
         ["disable", key] => d.disable(key),
         ["enable", key] => d.enable(key),
+        ["driver", key, module] => d.choose(key, module),
+        ["restart", key] => d.restart(key),
         ["apply"] => d.apply(None),
         ["apply", path] => d.apply(Some(path)),
         _ => {

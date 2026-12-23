@@ -12,6 +12,7 @@ desktop, so it doesn't use GNOME Settings.
 | Appearance | dark style and accent colour (`gsettings`) |
 | Desktop | the icons on the desktop, declared by SplashShell (`com.splashos.Shell`, see below) |
 | Devices | `/sys` and udev, `splash-devices` (below) |
+| Drivers | `/sys`, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
 | Accounts | Google, for YouTube in Media; Surf shows Google's sign-in page |
@@ -71,6 +72,23 @@ it; `splash-devices.service` applies that at boot and a udev rule when a
 device is plugged in. Graphics cards, disks in use and the last input device
 cannot be switched off. If somebody locks themselves out: start with
 `splashos.devices=all` on the kernel command line, everything stays on.
+
+## Drivers
+
+The Drivers page shows which driver each device has and what is wrong: none
+fits, it did not start, or firmware is missing (from the kernel log, and only
+if nothing came of the device: drivers try several versions). Drivers are part
+of the image, so nothing is installed here.
+
+Where the kernel has two drivers for a PCI device, another can be chosen
+(`splash-devices driver KEY MODULE`, through `driver_override`). It is tried at
+once; when it does not start, the kernel's choice comes back and nothing is
+remembered. The choice is in `/var/lib/splashos/devices/drivers` and
+`splash-devices.service` applies it at boot. Intel sound (`snd_hda_intel` or
+SOF) also needs a parameter of `snd_intel_dspcfg`; that is set as well.
+Graphics cards and disk controllers keep their driver: the screen and the
+system depend on them. `splashos.devices=all` ignores the choices too.
+`splash-devices restart KEY` stops a driver and starts it again.
 
 ## System updates
 
