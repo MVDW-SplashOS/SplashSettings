@@ -45,6 +45,8 @@ pub struct Config {
     pub advanced: crate::advanced::Advanced,
     /// the root helper of the Devices panel
     pub devices: Vec<String>,
+    /// the program behind the Registry page
+    pub registry: Vec<String>,
     /// the root helper for the accounts
     pub users: Vec<String>,
     /// where /sys, /proc and /var are ("/")
@@ -93,6 +95,7 @@ impl Config {
         let helper = words(&sys.env("SPLASH_SETTINGS_HELPER").unwrap_or_else(|| "pkexec /usr/bin/splash-update".into()));
         let devices = words(&sys.env("SPLASH_SETTINGS_DEVICES").unwrap_or_else(|| "pkexec /usr/bin/splash-devices".into()));
         let users = words(&sys.env("SPLASH_SETTINGS_USERS").unwrap_or_else(|| "pkexec /usr/bin/splash-users".into()));
+        let registry = words(&sys.env("SPLASH_SETTINGS_REGISTRY").unwrap_or_else(|| "registry".into()));
         let curl = sys.env("SPLASH_SETTINGS_CURL").unwrap_or_else(|| "curl".into());
         let reboot = words(&sys.env("SPLASH_SETTINGS_REBOOT").unwrap_or_else(|| "systemctl reboot".into()));
         let cache = sys
@@ -102,7 +105,7 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
         let advanced = crate::advanced::Advanced::from_sys(&*sys);
-        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), udisks: crate::disks::real(), advanced, devices, users, root: "/".into() }
+        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), udisks: crate::disks::real(), advanced, devices, registry, users, root: "/".into() }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {
@@ -145,7 +148,8 @@ impl Window {
     /// The sidebar for what is typed in the search.
     fn look(&self) {
         let query = self.search.text();
-        let found = if self.search_bar.is_search_mode() { search::find(&self.panels, &query) } else { Vec::new() };
+        let mut found = if self.search_bar.is_search_mode() { search::find(&self.panels, &query) } else { Vec::new() };
+        found.retain(|f| self.advanced.is_active() || !panels::is_advanced(&self.panels[f.panel].id));
         self.results.remove_all();
         for f in &found {
             self.results.append(&search::line(&self.panels[f.panel], f));
@@ -404,6 +408,17 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
             w.go(r.index() as usize);
         }
     });
+    for (i, _) in w.panels.iter().enumerate().filter(|(_, p)| panels::is_advanced(&p.id)) {
+        let weak = Rc::downgrade(&w);
+        cfg.advanced.follow(move |on| {
+            let Some(w) = weak.upgrade() else { return };
+            let Some(row) = w.sidebar.row_at_index(i as i32) else { return };
+            row.set_visible(on);
+            if !on && row.is_selected() {
+                w.show(panels::DEFAULT);
+            }
+        });
+    }
     w.show(panels::DEFAULT);
     // the panels' callbacks only hold weak references: the window keeps
     // the state alive until it is destroyed

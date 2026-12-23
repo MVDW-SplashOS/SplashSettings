@@ -180,7 +180,7 @@ fn world(name: &str) -> World {
     let advanced = splash_settings::advanced::Advanced::load(&tmp.path("home/settings.json"));
     // everything, for the pages; "simple" is the other view
     advanced.set(true);
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, udisks: disk_call, advanced, devices: vec!["devices".into()], users: vec!["users".into()], root: tmp.path("root") });
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, udisks: disk_call, advanced, devices: vec!["devices".into()], registry: vec!["registry".into()], users: vec!["users".into()], root: tmp.path("root") });
     World { sys, slow, cfg, tmp, actions, desktop, udisks }
 }
 
@@ -1780,6 +1780,102 @@ fn notifications(app: &adw::Application) {
     settle();
 }
 
+fn registry(app: &adw::Application) {
+    use splash_settings::panels::registry::{Registry, View};
+    let w = world("registry");
+    let folder = |path: &str, more: &str| Out::ok(&format!(r#"{{"path":"{path}","name":"x","locked":false{more}}}"#));
+    let value = |v: &str, changed: bool| format!(r#"{{"name":"Sleep","path":"/system/a/Sleep","kind":"bool","value":"{v}","default":"yes","changed":{changed},"choices":["yes","no"],"strict":true,"writable":true}}"#);
+    let a = |v: &str, changed| folder("/system/a", &format!(r#","extensible":true,"values":[{},{{"name":"Size","path":"/system/a/Size","kind":"integer","value":"5","default":"5","min":1,"max":9,"writable":true}}]"#, value(v, changed)));
+    w.slow.on("registry --json list /", folder("/", r#","folders":[{"name":"system","path":"/system","folders":true},{"name":"kernel","path":"/kernel","folders":true}]"#));
+    w.slow.first("registry --json list /system", folder("/system", r#","folders":[{"name":"a","path":"/system/a","folders":false},{"name":"b","path":"/system/b","folders":false}]"#));
+    w.slow.first("registry --json list /system/a", a("yes", false));
+    w.slow.first("registry --json list /system/b", Out::ok(r#"{"path":"/system/b","name":"b","locked":true}"#));
+    w.slow.first("registry --json list /nothing", Out { ok: false, stderr: "registry: There is no /nothing\n".into(), ..Out::default() });
+    w.slow.first("pkexec /usr/bin/registry --json list /system/b", folder("/system/b", r#","values":[{"name":"K","path":"/system/b/K","value":"v","writable":true}]"#));
+    let win = open(app, &w, "registry");
+    let p = win.panel("registry").get::<Registry>();
+    let page = || p.stack.visible_child_name().unwrap().to_string();
+    let names = || titles(&p.rows.borrow());
+    spin("the roots", || names() == ["system", "kernel"] && p.tree.n_items() == 2);
+
+    // a path that is typed: the tree opens down to it
+    p.path.set_text(" system/a/ ");
+    p.path.emit_activate();
+    spin("the folder", || names() == ["Sleep", "Size"]);
+    spin("the tree", || p.tree.n_items() == 4 && p.tree.selected() == 1);
+    assert_eq!(p.path.text(), "/system/a");
+
+    // a switch; the program says what is so afterwards
+    fn switch(w: &gtk::Widget) -> Option<gtk::Switch> {
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(s) = x.clone().downcast::<gtk::Switch>().ok().or_else(|| switch(&x)) {
+                return Some(s);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+    w.slow.first("registry --json set /system/a/Sleep no", Out::ok(""));
+    w.slow.first("registry --json list /system/a", a("no", true));
+    let s = switch(p.rows.borrow()[0].upcast_ref()).unwrap();
+    assert!(s.is_active());
+    s.set_active(false);
+    spin("set", || p.shown.borrow().values[0].changed);
+    assert!(!switch(p.rows.borrow()[0].upcast_ref()).unwrap().is_active());
+
+    // the dialog stays open with what is wrong
+    w.slow.first("registry --json set /system/a/Size 5x", Out { ok: false, stderr: "registry: Size is a number\n".into(), ..Out::default() });
+    let row = p.rows.borrow()[1].clone();
+    row.emit_by_name::<()>("activated", &[]);
+    settle();
+    let d = win.window.visible_dialog().expect("the setting");
+    fn entry(w: &gtk::Widget) -> Option<adw::EntryRow> {
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(e) = x.clone().downcast::<adw::EntryRow>().ok().or_else(|| entry(&x)) {
+                return Some(e);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+    let save = button_in(&d, "_Save");
+    assert!(!save.is_sensitive(), "nothing to save");
+    entry(d.upcast_ref()).unwrap().set_text("5x");
+    save.emit_clicked();
+    spin("refused", || w.slow.ran("registry --json set /system/a/Size 5x") && save.is_sensitive());
+    assert!(win.window.visible_dialog().is_some());
+    w.slow.first("registry --json set /system/a/Size 7", Out::ok(""));
+    entry(d.upcast_ref()).unwrap().set_text("7");
+    save.emit_clicked();
+    spin("saved", || win.window.visible_dialog().is_none());
+
+    // only for administrators
+    p.tree.set_selected(2);
+    spin("locked", || page() == "status" && p.status.title() == "Administrator Needed");
+    assert!(p.unlock.is_visible());
+    p.unlock.emit_clicked();
+    spin("unlocked", || page() == "list" && names() == ["K"]);
+
+    p.go("/nothing");
+    spin("not there", || page() == "status" && p.status.title() == "Folder Not Found");
+    w.slow.first("registry --json changes", Out::ok(&format!("[{}]", value("no", true))));
+    p.open(View::Changes);
+    spin("the changes", || page() == "list" && names() == ["Sleep"]);
+    w.slow.first("registry --json reset /system/a/Sleep", Out::ok(""));
+    w.slow.first("registry --json changes", Out::ok("[]"));
+    p.change(vec!["reset".into(), "/system/a/Sleep".into()], |why| assert!(why.is_none()));
+    spin("no changes", || page() == "status" && p.status.title() == "No Changes");
+
+    // not in the simple view
+    w.cfg.advanced.set(false);
+    settle();
+    assert_ne!(win.sidebar.selected_row().map(|r| win.panels[r.index() as usize].id.clone()).as_deref(), Some("registry"));
+    win.window.close();
+    settle();
+}
+
 fn power(app: &adw::Application) {
     use splash_settings::panels::power::Power;
     let w = world("power");
@@ -1972,7 +2068,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 28] = [
+        let scenarios: [(&str, Scenario); 29] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -1998,6 +2094,7 @@ fn main() {
             ("search", search),
             ("notifications", notifications),
             ("power", power),
+            ("registry", registry),
             ("accessibility", accessibility),
             ("default apps", default_apps),
             ("connections", connections),

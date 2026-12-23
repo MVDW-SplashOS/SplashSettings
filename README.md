@@ -23,6 +23,7 @@ desktop, so it doesn't use GNOME Settings.
 | System Update | the update server, `splash-update` |
 | Accounts | who can log in and automatic login, `splash-users` (below); Google, for YouTube in Media: Surf shows Google's sign-in page |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
+| Registry | only with Advanced Settings on: every setting in a tree, through [`registry`](https://github.com/MVDW-SplashOS/registry) |
 | About | `hostnamectl`, `/proc` |
 | Apps | the settings other apps declare (below) |
 

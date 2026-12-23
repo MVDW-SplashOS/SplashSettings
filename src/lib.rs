@@ -12,6 +12,7 @@ pub mod input;
 pub mod keep;
 pub mod osrelease;
 pub mod polkit;
+pub mod registry;
 pub mod search;
 pub mod sys;
 pub mod units;

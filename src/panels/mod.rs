@@ -20,6 +20,7 @@ pub mod network;
 pub mod notifications;
 pub mod power;
 pub mod privacy;
+pub mod registry;
 pub mod sound;
 pub mod updates;
 
@@ -59,6 +60,11 @@ fn declared(id: String, a: Rc<apps::AppPanel>) -> Panel {
     Panel { id, title: a.app.name.clone(), icon: a.app.gicon(), page: a.page.clone(), refresh: Rc::new(move || s.refresh()), state: a }
 }
 
+/// Only in the sidebar with the advanced settings on.
+pub fn is_advanced(id: &str) -> bool {
+    id == "registry"
+}
+
 /// The prefix of the panels of apps.
 pub const APP_PREFIX: &str = "app/";
 
@@ -80,6 +86,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let time = datetime::DateTime::new(cfg);
     let up = updates::Updates::new(cfg, window);
     let privacy = privacy::Privacy::new(cfg);
+    let registry = registry::Registry::new(cfg);
     let about = about::About::new(cfg);
     let mut all = vec![
         panel("network", "Wi-Fi & Network", "network-wireless-symbolic", net.page.clone(), net, network::Network::refresh),
@@ -99,6 +106,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
         panel("datetime", "Date & Time", "preferences-system-time-symbolic", time.page.clone(), time, datetime::DateTime::refresh),
         panel("updates", "System Update", "software-update-available-symbolic", up.page.clone(), up, updates::Updates::refresh),
         panel("privacy", "Privacy", "preferences-system-privacy-symbolic", privacy.page.clone(), privacy, privacy::Privacy::refresh),
+        panel("registry", "Registry", "preferences-other-symbolic", registry.page.clone(), registry, registry::Registry::refresh),
         panel("about", "About", "help-about-symbolic", about.page.clone(), about, about::About::refresh),
     ];
     // icons on the desktop: what SplashShell declares

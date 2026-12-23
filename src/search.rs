@@ -34,6 +34,7 @@ fn keywords(id: &str) -> &'static str {
         "datetime" => "clock 24-hour am pm seconds weekday time zone timezone ntp",
         "updates" => "upgrade version software",
         "privacy" => "problem reports telemetry",
+        "registry" => "regedit configuration files kernel parameters sysctl gsettings dconf advanced tweak",
         "about" => "system information device name hostname version kernel processor memory graphics card",
         _ => "",
     }
