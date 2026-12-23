@@ -7,7 +7,6 @@ use crate::gui::{self, Config};
 use adw::prelude::*;
 use std::rc::{Rc, Weak};
 
-const BACKGROUND: &str = "org.gnome.desktop.background";
 const SCHEMA: &str = "org.gnome.desktop.interface";
 /// SplashAdwaita's own schema
 const SPLASH: &str = "com.splashos.desktop";
@@ -41,10 +40,6 @@ pub struct Appearance {
     pub colored: adw::SwitchRow,
     pub swatches: gtk::Box,
     pub accents: Vec<gtk::ToggleButton>,
-    pub daily: adw::SwitchRow,
-    pub wall: adw::ActionRow,
-    /// the picture that was chosen last
-    own: std::cell::RefCell<String>,
     pub less_motion: adw::SwitchRow,
     pub less_graphics: adw::SwitchRow,
     /// the color to go back to when accent colors are switched on again
@@ -106,15 +101,6 @@ impl Appearance {
         accent_group.add(&swatches);
         content.add(&style);
         content.add(&accent_group);
-        let walls = gui::group("Wallpaper", "");
-        let daily = adw::SwitchRow::builder().title("Picture of the Day").subtitle("Another landscape every day, from Bing").build();
-        let wall = adw::ActionRow::builder().title("Your Own Picture").use_markup(false).build();
-        let choose = gui::button("Choose…", "");
-        wall.add_suffix(&choose);
-        wall.set_activatable_widget(Some(&choose));
-        walls.add(&daily);
-        walls.add(&wall);
-        content.add(&walls);
         let effects = gui::group("Effects", "");
         let less_motion = adw::SwitchRow::builder().title("Reduced Animations").subtitle("Windows, menus and workspaces change at once").build();
         let less_graphics = adw::SwitchRow::builder().title("Reduced Graphics").subtitle("Solid colors instead of blurred glass, faster on computers without a graphics card").build();
@@ -127,7 +113,7 @@ impl Appearance {
             gtk::style_context_add_provider_for_display(&d, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
         let page = gui::page("Appearance", &content, None);
-        let a = Rc::new_cyclic(|me| Appearance { cfg: cfg.clone(), me: me.clone(), page, light, dark, accent_group, colored, swatches, accents, daily, wall, own: Default::default(), less_motion, less_graphics, last: Default::default(), syncing: Default::default() });
+        let a = Rc::new_cyclic(|me| Appearance { cfg: cfg.clone(), me: me.clone(), page, light, dark, accent_group, colored, swatches, accents, less_motion, less_graphics, last: Default::default(), syncing: Default::default() });
         for (b, value) in [(&a.light, "default"), (&a.dark, "prefer-dark")] {
             let me = a.me.clone();
             b.connect_toggled(move |b| {
@@ -144,23 +130,6 @@ impl Appearance {
             if !a.syncing.get() {
                 let name = if s.is_active() { ACCENTS[a.last.get()].0 } else { NONE };
                 a.cfg.sys.run("gsettings", &["set", SCHEMA, "accent-color", name]);
-            }
-        });
-        let me = a.me.clone();
-        a.daily.connect_active_notify(move |s| {
-            let Some(a) = me.upgrade().filter(|a| !a.syncing.get()) else { return };
-            let own = a.own.borrow().clone();
-            match (s.is_active(), own.is_empty()) {
-                (true, _) => a.set_wallpaper(None),
-                (_, false) => a.set_wallpaper(Some(&own)),
-                // none yet
-                _ => a.choose_wallpaper(),
-            }
-        });
-        let me = a.me.clone();
-        choose.connect_clicked(move |_| {
-            if let Some(a) = me.upgrade() {
-                a.choose_wallpaper();
             }
         });
         // the desktop's key says whether there are animations
@@ -188,61 +157,7 @@ impl Appearance {
         a
     }
 
-    /// None: the picture of the day (SplashShell takes the key's default for
-    /// that).
-    pub fn set_wallpaper(&self, uri: Option<&str>) {
-        for key in ["picture-uri", "picture-uri-dark"] {
-            let out = match uri {
-                Some(u) => self.cfg.sys.run("gsettings", &["set", BACKGROUND, key, &u.to_variant().print(false)]),
-                None => self.cfg.sys.run("gsettings", &["reset", BACKGROUND, key]),
-            };
-            if !out.ok {
-                gui::toast(&self.page, "The wallpaper could not be changed");
-                break;
-            }
-        }
-        self.show_wallpaper();
-    }
-
-    fn choose_wallpaper(&self) {
-        let filter = gtk::FileFilter::new();
-        filter.set_name(Some("Pictures"));
-        filter.add_pixbuf_formats();
-        let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
-        filters.append(&filter);
-        let dialog = gtk::FileDialog::builder().title("Choose a Wallpaper").filters(&filters).modal(true).build();
-        if let Some(p) = gtk::glib::user_special_dir(gtk::glib::UserDirectory::Pictures) {
-            dialog.set_initial_folder(Some(&gtk::gio::File::for_path(p)));
-        }
-        let me = self.me.clone();
-        let window = self.page.root().and_downcast::<gtk::Window>();
-        dialog.open(window.as_ref(), None::<&gtk::gio::Cancellable>, move |r| {
-            let Some(a) = me.upgrade() else { return };
-            match r {
-                Ok(file) => a.set_wallpaper(Some(&file.uri())),
-                // changed their mind: the switch as it was
-                Err(_) => a.show_wallpaper(),
-            }
-        });
-    }
-
-    fn show_wallpaper(&self) {
-        // what was chosen: gsettings cannot tell a choice from the default,
-        // but the default is GNOME's own picture
-        let uri = unquote(&self.cfg.sys.run("gsettings", &["get", BACKGROUND, "picture-uri"]).stdout);
-        let own = uri.starts_with("file:") && !uri.contains("/share/backgrounds/gnome/");
-        if own {
-            *self.own.borrow_mut() = uri.clone();
-        }
-        let name = gtk::gio::File::for_uri(&self.own.borrow()).basename().map(|b| b.to_string_lossy().into_owned());
-        self.wall.set_subtitle(&name.filter(|_| !self.own.borrow().is_empty()).unwrap_or_default());
-        let before = self.syncing.replace(true);
-        self.daily.set_active(!own);
-        self.syncing.set(before);
-    }
-
     pub fn refresh(&self) {
-        self.show_wallpaper();
         let sys = &self.cfg.sys;
         self.syncing.set(true);
         let scheme = unquote(&sys.run("gsettings", &["get", SCHEMA, "color-scheme"]).stdout);
