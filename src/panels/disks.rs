@@ -1,0 +1,567 @@
+//! Disks: every disk with what is on it (crate::disks). A volume opens to
+//! mount, rename, check, format or delete it. udisks does the work; what
+//! SplashOS runs from is locked.
+
+use crate::disks::{self, Disk, Format, Part, Step, Volume};
+use crate::gui::{self, Config};
+use adw::prelude::*;
+use gtk::glib::{self, Variant};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::{Rc, Weak};
+
+/// How often the page looks whether a disk came, went or was mounted, in
+/// seconds.
+const LOOK: u32 = 2;
+const GB: f64 = 1e9;
+
+type R<T> = Result<T, String>;
+type Make = Box<dyn FnOnce(&Disk) -> R<Vec<Step>>>;
+
+pub struct VolumeRow {
+    pub volume: Volume,
+    pub row: adw::ExpanderRow,
+    /// what can be done with it: "mount", "format", ...
+    pub actions: Vec<(&'static str, adw::ActionRow)>,
+}
+
+pub struct DiskGroup {
+    pub disk: Disk,
+    pub group: adw::PreferencesGroup,
+    pub erase: gtk::Button,
+    pub eject: gtk::Button,
+    pub volumes: Vec<VolumeRow>,
+    /// (offset, button) of the free spaces
+    pub free: Vec<(u64, gtk::Button)>,
+}
+
+/// The dialog for a new volume.
+pub struct Form {
+    pub dialog: adw::AlertDialog,
+    pub kind: adw::ComboRow,
+    pub name: adw::EntryRow,
+    pub size: adw::SpinRow,
+    /// "everything on it may go"
+    pub sure: gtk::CheckButton,
+    pub problem: gtk::Label,
+    pub formats: Vec<Format>,
+}
+
+/// What the form is for.
+#[derive(Clone)]
+enum Job {
+    Format(Volume),
+    Erase,
+    /// offset and size of the free space
+    Create(u64, u64),
+}
+
+pub struct Disks {
+    cfg: Rc<Config>,
+    me: Weak<Disks>,
+    pub page: adw::NavigationPage,
+    content: adw::PreferencesPage,
+    /// what is being done
+    pub banner: adw::Banner,
+    pub groups: RefCell<Vec<DiskGroup>>,
+    trouble: RefCell<Option<adw::PreferencesGroup>>,
+    shown: RefCell<Option<(R<Vec<Disk>>, bool)>>,
+    /// the volumes that are open
+    open: Rc<RefCell<HashSet<String>>>,
+    pub question: RefCell<Option<adw::AlertDialog>>,
+    pub last_form: RefCell<Weak<Form>>,
+    pub busy: Cell<bool>,
+    stamp: RefCell<String>,
+}
+
+/// udisks' words, for people.
+fn words(e: &str) -> String {
+    let low = e.to_lowercase();
+    if low.contains("not authorized") || low.contains("dismissed") {
+        "It was not allowed. Nothing more was changed".into()
+    } else if low.contains("busy") || low.contains("in use") {
+        "It is in use. Close the files and apps that use it and try again".into()
+    } else {
+        e.trim().lines().last().unwrap_or("It did not work").to_string()
+    }
+}
+
+fn find<'a>(disk: &'a Disk, path: &str) -> R<&'a Volume> {
+    disk.volumes().find(|v| v.path == path).ok_or_else(|| "The volume is gone".to_string())
+}
+
+impl Disks {
+    pub fn new(cfg: &Rc<Config>) -> Rc<Disks> {
+        let content = adw::PreferencesPage::new();
+        let banner = adw::Banner::new("");
+        let page = gui::page("Disks", &content, Some(banner.upcast_ref()));
+        let d = Rc::new_cyclic(|me| Disks {
+            cfg: cfg.clone(),
+            me: me.clone(),
+            page,
+            content,
+            banner,
+            groups: RefCell::default(),
+            trouble: RefCell::default(),
+            shown: RefCell::default(),
+            open: Rc::default(),
+            question: RefCell::default(),
+            last_form: RefCell::default(),
+            busy: Cell::new(false),
+            stamp: RefCell::default(),
+        });
+        let me = d.me.clone();
+        cfg.advanced.follow(move |on| {
+            let Some(d) = me.upgrade() else { return };
+            d.content.set_description(if on { "" } else { "The disks in and on this computer. The advanced settings show every partition." });
+            if d.page.is_mapped() {
+                d.refresh();
+            }
+        });
+        let me = d.me.clone();
+        glib::timeout_add_seconds_local(LOOK, move || {
+            let Some(d) = me.upgrade() else { return glib::ControlFlow::Break };
+            if d.page.is_mapped() && !d.busy.get() && disks::stamp(&*d.cfg.sys) != *d.stamp.borrow() {
+                d.refresh();
+            }
+            glib::ControlFlow::Continue
+        });
+        d
+    }
+
+    pub fn refresh(&self) {
+        if self.busy.get() {
+            return;
+        }
+        *self.stamp.borrow_mut() = disks::stamp(&*self.cfg.sys);
+        let advanced = self.cfg.advanced.on();
+        let now = (disks::scan(&*self.cfg.sys).map(|all| all.into_iter().filter(|d| advanced || !d.image).collect::<Vec<_>>()), advanced);
+        if self.shown.borrow().as_ref() == Some(&now) {
+            return;
+        }
+        for g in self.groups.borrow_mut().drain(..) {
+            self.content.remove(&g.group);
+        }
+        if let Some(g) = self.trouble.take() {
+            self.content.remove(&g);
+        }
+        let trouble = match &now.0 {
+            Err(e) => Some(e.as_str()),
+            Ok(all) if all.is_empty() => Some("There are no disks"),
+            Ok(_) => None,
+        };
+        if let Some(t) = trouble {
+            let g = gui::group("", t);
+            self.content.add(&g);
+            self.trouble.replace(Some(g));
+        }
+        for d in now.0.iter().flatten() {
+            let g = self.group(d, advanced);
+            self.content.add(&g.group);
+            self.groups.borrow_mut().push(g);
+        }
+        self.shown.replace(Some(now));
+    }
+
+    fn group(&self, d: &Disk, advanced: bool) -> DiskGroup {
+        let mut about = vec![disks::size(d.size), d.kind.to_string()];
+        about.extend(advanced.then(|| d.device.clone()));
+        about.extend(d.health.as_ref().and_then(|h| h.temperature).filter(|_| advanced).map(|t| format!("{t} °C")));
+        about.extend(d.read_only.then(|| "Write protected".to_string()));
+        let group = gui::group(&glib::markup_escape_text(&d.name), &glib::markup_escape_text(&about.join(" · ")));
+
+        let erase = gui::button("Erase…", "");
+        // simple: not the disks in the computer, unless there is nothing on it
+        erase.set_visible(d.locked.is_none() && (advanced || d.removable || d.volumes().next().is_none()));
+        let eject = gtk::Button::builder().icon_name("media-eject-symbolic").tooltip_text("Eject").valign(gtk::Align::Center).build();
+        eject.set_visible(d.locked.is_none() && d.removable && (d.power_off || d.ejectable));
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        buttons.append(&erase);
+        buttons.append(&eject);
+        group.set_header_suffix(Some(&buttons));
+        let (me, disk) = (self.me.clone(), d.clone());
+        erase.connect_clicked(move |_| {
+            if let Some(p) = me.upgrade() {
+                p.form(&disk, Job::Erase);
+            }
+        });
+        let (me, disk) = (self.me.clone(), d.clone());
+        eject.connect_clicked(move |_| {
+            if let Some(p) = me.upgrade() {
+                p.go("Ejecting…", &disk, Box::new(Disk::eject), |p, _| gui::toast(&p.page, "It can be taken out now"));
+            }
+        });
+
+        if d.health.as_ref().is_some_and(|h| !h.good) {
+            let row = adw::ActionRow::builder().title("This disk is failing").subtitle("Copy your files to another disk as soon as you can").build();
+            let sign = gtk::Image::from_icon_name("dialog-warning-symbolic");
+            sign.add_css_class("warning");
+            row.add_prefix(&sign);
+            group.add(&row);
+        }
+        if d.volumes().next().is_some() {
+            group.add(&map(d));
+        } else {
+            group.add(&adw::ActionRow::builder().title("Empty").subtitle("Erase it to make a volume for your files").build());
+        }
+        let (mut volumes, mut free) = (vec![], vec![]);
+        for p in &d.parts {
+            match p {
+                Part::Volume(v) if advanced || !v.hidden => {
+                    let row = self.volume(d, v, advanced);
+                    group.add(&row.row);
+                    volumes.push(row);
+                }
+                Part::Free { offset, size } if advanced => {
+                    let row = adw::ActionRow::builder().title("Free Space").subtitle(disks::size(*size)).build();
+                    let new = gui::button("New Volume…", "");
+                    row.add_suffix(&new);
+                    group.add(&row);
+                    let (me, disk, job) = (self.me.clone(), d.clone(), Job::Create(*offset, *size));
+                    new.connect_clicked(move |_| {
+                        if let Some(p) = me.upgrade() {
+                            p.form(&disk, job.clone());
+                        }
+                    });
+                    free.push((*offset, new));
+                }
+                _ => {}
+            }
+        }
+        DiskGroup { disk: d.clone(), group, erase, eject, volumes, free }
+    }
+
+    fn volume(&self, d: &Disk, v: &Volume, advanced: bool) -> VolumeRow {
+        let row = adw::ExpanderRow::builder().title(glib::markup_escape_text(&v.title())).subtitle(glib::markup_escape_text(&v.about())).build();
+        row.add_prefix(&gtk::Image::from_icon_name(if d.removable { "drive-removable-media-symbolic" } else { "drive-harddisk-symbolic" }));
+        if v.locked.is_some() {
+            let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
+            lock.set_tooltip_text(Some("Protected"));
+            row.add_suffix(&lock);
+        }
+        row.set_expanded(self.open.borrow().contains(&v.path));
+        let (open, path) = (self.open.clone(), v.path.clone());
+        row.connect_expanded_notify(move |r| {
+            if r.is_expanded() {
+                open.borrow_mut().insert(path.clone());
+            } else {
+                open.borrow_mut().remove(&path);
+            }
+        });
+        let info = |title: &str, value: &str| {
+            if !value.is_empty() {
+                let r = gui::info_row(title, "");
+                r.set_use_markup(false);
+                r.set_subtitle(value);
+                row.add_row(&r);
+            }
+        };
+        info("Protected", v.locked.unwrap_or(""));
+        info("Mounted At", &v.mounts.join("\n"));
+        if advanced {
+            info("Device", &v.device);
+            info("Partition Name", &v.part_name);
+            info("UUID", &v.uuid);
+        }
+
+        let mut actions = vec![];
+        let mut action = |id: &'static str, title: &str, about: &str, shown: bool, run: Box<dyn Fn(&Disks, &Disk, &Volume)>| {
+            if !shown || v.locked.is_some() {
+                return;
+            }
+            let r = adw::ActionRow::builder().title(title).subtitle(about).activatable(true).build();
+            if matches!(id, "format" | "delete") {
+                r.add_css_class("error");
+            }
+            let (me, d, v) = (self.me.clone(), d.clone(), v.clone());
+            r.connect_activated(move |_| {
+                if let Some(p) = me.upgrade() {
+                    run(&p, &d, &v);
+                }
+            });
+            row.add_row(&r);
+            actions.push((id, r));
+        };
+        let mounted = !v.mounts.is_empty();
+        action("open", "Open in Files", "", mounted, Box::new(|p, _, v| p.open(v)));
+        action("unmount", "Unmount", "Before you take it out, or to change it", mounted, Box::new(|p, d, v| p.simple("Unmounting…", d, v, Volume::unmount, "It is not in use any more")));
+        action("mount", "Mount", "Makes its files available", v.filesystem && !mounted, Box::new(|p, d, v| p.simple("Mounting…", d, v, Volume::mount, "Its files are in Files now")));
+        action("rename", "Rename…", "", v.filesystem, Box::new(|p, d, v| p.ask_name(d, v)));
+        action("check", "Check for Errors", "", v.can_check() && advanced, Box::new(|p, d, v| p.check(d, v)));
+        action("format", "Format…", "Deletes everything on it", !v.container, Box::new(|p, d, v| p.form(d, Job::Format(v.clone()))));
+        action("delete", "Delete Partition…", "Deletes everything on it and leaves free space", v.partition && advanced, Box::new(|p, d, v| p.ask_delete(d, v)));
+        VolumeRow { volume: v.clone(), row, actions }
+    }
+
+    // ---- doing something ---------------------------------------------------
+
+    /// Look again, make the steps for what is there now and take them.
+    fn go(&self, doing: &str, shown: &Disk, make: Make, done: impl FnOnce(&Disks, Vec<Variant>) + 'static) {
+        if self.busy.get() {
+            return;
+        }
+        let steps = disks::scan(&*self.cfg.sys).and_then(|all| {
+            let now = all.into_iter().find(|d| d.same(shown)).ok_or("The disk has changed. Look at it again before you try")?;
+            make(&now)
+        });
+        let steps = match steps {
+            Ok(s) => s,
+            Err(e) => {
+                self.refresh();
+                return gui::toast(&self.page, &e);
+            }
+        };
+        self.busy.set(true);
+        self.content.set_sensitive(false);
+        self.banner.set_title(doing);
+        self.banner.set_revealed(true);
+        let me = self.me.clone();
+        run(self.cfg.udisks.clone(), steps.into_iter(), vec![], Box::new(move |out| {
+            let Some(p) = me.upgrade() else { return };
+            p.busy.set(false);
+            p.content.set_sensitive(true);
+            p.banner.set_revealed(false);
+            p.refresh();
+            match out {
+                Ok(replies) => done(&p, replies),
+                Err(e) => gui::toast(&p.page, &words(&e)),
+            }
+        }));
+    }
+
+    fn simple(&self, doing: &str, d: &Disk, v: &Volume, make: fn(&Volume) -> R<Vec<Step>>, said: &'static str) {
+        let path = v.path.clone();
+        self.go(doing, d, Box::new(move |d| make(find(d, &path)?)), move |p, _| gui::toast(&p.page, said));
+    }
+
+    fn open(&self, v: &Volume) {
+        let Some(m) = v.mounts.first() else { return };
+        let uri = gtk::gio::File::for_path(m).uri();
+        if let Err(e) = gtk::gio::AppInfo::launch_default_for_uri(&uri, None::<&gtk::gio::AppLaunchContext>) {
+            gui::toast(&self.page, e.message());
+        }
+    }
+
+    fn check(&self, d: &Disk, v: &Volume) {
+        let (path, disk, volume) = (v.path.clone(), d.clone(), v.clone());
+        self.go("Checking…", d, Box::new(move |d| find(d, &path)?.check()), move |p, replies| {
+            // (the other replies are of mounting)
+            if replies.iter().find_map(|r| r.get::<(bool,)>()) != Some((false,)) {
+                return gui::toast(&p.page, "There are no errors");
+            }
+            let me = p.me.clone();
+            p.ask("Repair This Volume?", &format!("There are errors on “{}”. Repairing can lose damaged files: copy what matters first, if you can.", volume.title()), "Repair", move || {
+                let Some(p) = me.upgrade() else { return };
+                let path = volume.path.clone();
+                p.go("Repairing…", &disk, Box::new(move |d| find(d, &path)?.repair()), |p, replies| {
+                    let good = replies.iter().find_map(|r| r.get::<(bool,)>()) == Some((true,));
+                    gui::toast(&p.page, if good { "It was repaired" } else { "It could not be repaired" });
+                });
+            });
+        });
+    }
+
+    fn ask(&self, heading: &str, body: &str, ok: &str, then: impl Fn() + 'static) {
+        let q = adw::AlertDialog::new(Some(heading), Some(body));
+        q.add_responses(&[("cancel", "Cancel"), ("ok", ok)]);
+        q.set_response_appearance("ok", adw::ResponseAppearance::Destructive);
+        q.set_close_response("cancel");
+        q.set_default_response(Some("cancel"));
+        q.connect_response(None, move |_, r| {
+            if r == "ok" {
+                then();
+            }
+        });
+        q.present(Some(&self.page));
+        self.question.replace(Some(q));
+    }
+
+    fn ask_delete(&self, d: &Disk, v: &Volume) {
+        let (me, disk, path) = (self.me.clone(), d.clone(), v.path.clone());
+        self.ask(&format!("Delete “{}”?", v.title()), &format!("The partition of {} on {} and everything on it will be gone for good.", disks::size(v.size), d.name), "Delete", move || {
+            let Some(p) = me.upgrade() else { return };
+            let path = path.clone();
+            p.go("Deleting…", &disk, Box::new(move |d| find(d, &path)?.delete()), |p, _| gui::toast(&p.page, "The partition was deleted"));
+        });
+    }
+
+    fn ask_name(&self, d: &Disk, v: &Volume) {
+        let q = adw::AlertDialog::new(Some("Rename Volume"), None);
+        q.add_responses(&[("cancel", "Cancel"), ("ok", "Rename")]);
+        q.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        q.set_close_response("cancel");
+        q.set_default_response(Some("ok"));
+        let name = adw::EntryRow::builder().title("Name").text(&v.label).activates_default(true).build();
+        let list = adw::PreferencesGroup::new();
+        list.add(&name);
+        let problem = problem_label();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.append(&list);
+        content.append(&problem);
+        q.set_extra_child(Some(&content));
+        let (weak, fs) = (q.downgrade(), v.fs.clone());
+        name.connect_changed(move |n| {
+            let Some(q) = weak.upgrade() else { return };
+            let wrong = disks::label_problem(&fs, n.text().trim());
+            q.set_response_enabled("ok", wrong.is_none());
+            problem.set_text(&wrong.unwrap_or_default());
+        });
+        let (me, disk, path) = (self.me.clone(), d.clone(), v.path.clone());
+        q.connect_response(None, move |_, r| {
+            let Some(p) = me.upgrade().filter(|_| r == "ok") else { return };
+            let (path, name) = (path.clone(), name.text().trim().to_string());
+            p.go("Renaming…", &disk, Box::new(move |d| find(d, &path)?.rename(&name)), |p, _| gui::toast(&p.page, "It has its new name"));
+        });
+        q.present(Some(&self.page));
+        self.question.replace(Some(q));
+    }
+
+    fn form(&self, d: &Disk, job: Job) {
+        let (heading, ok, room) = match &job {
+            Job::Format(v) => (format!("Format “{}”?", v.title()), "Format", v.size),
+            Job::Erase => (format!("Erase “{}”?", d.name), "Erase", d.size),
+            Job::Create(_, size) => ("New Volume".to_string(), "Create", *size),
+        };
+        let body = match &job {
+            Job::Format(v) => format!("Everything on this volume of {} will be deleted for good{}.", disks::size(v.size), v.used.map_or(String::new(), |u| format!(": {} of files", disks::size(u)))),
+            Job::Erase => {
+                let names: Vec<String> = d.volumes().filter(|v| !v.container).map(Volume::title).collect();
+                format!("Everything on this disk of {} will be deleted for good{}. It gets one empty volume.", disks::size(d.size), if names.is_empty() { String::new() } else { format!(": {}", names.join(", ")) })
+            }
+            Job::Create(..) => format!("On {}", d.name),
+        };
+        let formats = disks::formats(&*self.cfg.sys, room, d.removable);
+        let titles: Vec<&str> = formats.iter().map(|f| f.title).collect();
+        let kind = adw::ComboRow::builder().title("Type").model(&gtk::StringList::new(&titles)).build();
+        let name = adw::EntryRow::builder().title("Name").build();
+        let max = room as f64 / GB;
+        let size = adw::SpinRow::with_range((max / 100.0).clamp(0.01, 0.1), max, (max / 100.0).clamp(0.01, 10.0));
+        size.set_title("Size in GB");
+        size.set_digits(2);
+        size.set_value(max);
+        size.set_visible(matches!(job, Job::Create(..)));
+        let fields = adw::PreferencesGroup::new();
+        fields.add(&name);
+        fields.add(&kind);
+        fields.add(&size);
+        let sure = gtk::CheckButton::with_label("Everything on it can be deleted");
+        sure.set_visible(!matches!(job, Job::Create(..)));
+        let problem = problem_label();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.append(&fields);
+        content.append(&sure);
+        content.append(&problem);
+        let dialog = adw::AlertDialog::new(Some(&heading), Some(&body));
+        dialog.set_extra_child(Some(&content));
+        dialog.add_responses(&[("cancel", "Cancel"), ("ok", ok)]);
+        dialog.set_response_appearance("ok", if sure.is_visible() { adw::ResponseAppearance::Destructive } else { adw::ResponseAppearance::Suggested });
+        dialog.set_close_response("cancel");
+        let f = Rc::new(Form { dialog, kind, name, size, sure, problem, formats });
+
+        let weak = Rc::downgrade(&f);
+        let check = move || {
+            let Some(f) = weak.upgrade() else { return };
+            let wrong = match f.formats.get(f.kind.selected() as usize) {
+                Some(t) => disks::label_problem(t.fs, f.name.text().trim()),
+                None => Some("SplashOS cannot format a disk of this size".into()),
+            };
+            f.dialog.set_response_enabled("ok", wrong.is_none() && (f.sure.is_active() || !f.sure.is_visible()));
+            f.problem.set_text(&wrong.unwrap_or_default());
+        };
+        check();
+        let c = check.clone();
+        f.name.connect_changed(move |_| c());
+        let c = check.clone();
+        f.sure.connect_toggled(move |_| c());
+        f.kind.connect_selected_notify(move |_| check());
+
+        let (me, disk) = (self.me.clone(), d.clone());
+        let keep = RefCell::new(Some(f.clone()));
+        f.dialog.connect_response(None, move |_, r| {
+            let (Some(p), Some(f)) = (me.upgrade(), keep.take()) else { return };
+            let Some(t) = f.formats.get(f.kind.selected() as usize).filter(|_| r == "ok") else { return };
+            let (fs, name, wanted) = (t.fs, f.name.text().trim().to_string(), f.size.value());
+            let (doing, said) = match &job {
+                Job::Format(_) => ("Formatting…", "It was formatted"),
+                Job::Erase => ("Erasing…", "The disk was erased"),
+                Job::Create(..) => ("Making a new volume…", "The volume is ready"),
+            };
+            let job = job.clone();
+            let make = move |d: &Disk| match job {
+                Job::Format(v) => find(d, &v.path)?.format(fs, &name),
+                Job::Erase => d.erase(fs, &name),
+                Job::Create(offset, room) => {
+                    // all of it, not what is left after rounding
+                    let size = if wanted >= max - 0.01 { room } else { ((wanted * GB) as u64 >> 20) << 20 };
+                    d.create(offset, size, fs, &name)
+                }
+            };
+            p.go(doing, &disk, Box::new(make), move |p, _| gui::toast(&p.page, said));
+        });
+        f.dialog.present(Some(&self.page));
+        self.question.replace(Some(f.dialog.clone()));
+        *self.last_form.borrow_mut() = Rc::downgrade(&f);
+    }
+}
+
+/// One step after the other, until one fails.
+fn run(call: disks::Call, mut steps: std::vec::IntoIter<Step>, mut replies: Vec<Variant>, done: Box<dyn FnOnce(R<Vec<Variant>>)>) {
+    let Some(step) = steps.next() else { return done(Ok(replies)) };
+    let next = call.clone();
+    call(step, Box::new(move |out| match out {
+        Ok(v) => {
+            replies.push(v);
+            run(next, steps, replies, done);
+        }
+        Err(e) => done(Err(e)),
+    }));
+}
+
+fn problem_label() -> gtk::Label {
+    gtk::Label::builder().wrap(true).css_classes(["dim-label", "caption"]).build()
+}
+
+/// The disk as a bar: the volumes in their order, dark where they are full.
+fn map(d: &Disk) -> adw::PreferencesRow {
+    let total = d.size.max(1) as f64;
+    let parts: Vec<(f64, Option<f64>)> = d
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Volume(v) if v.container => None,
+            Part::Volume(v) => Some((v.size as f64 / total, Some(v.used.map_or(0.0, |u| u as f64 / v.size.max(1) as f64)))),
+            Part::Free { size, .. } => Some((*size as f64 / total, None)),
+        })
+        .collect();
+    let bar = gtk::DrawingArea::builder().content_height(14).hexpand(true).margin_top(14).margin_bottom(14).margin_start(14).margin_end(14).accessible_role(gtk::AccessibleRole::Img).build();
+    let text: Vec<String> = d.volumes().filter(|v| !v.container).map(|v| format!("{}, {}", v.title(), v.about())).collect();
+    bar.update_property(&[gtk::accessible::Property::Label(&text.join("; "))]);
+    // the colour to draw in
+    bar.add_css_class("accent");
+    bar.set_draw_func(move |w, cr, width, height| {
+        const GAP: f64 = 2.0;
+        const LEAST: f64 = 4.0;
+        let (c, h) = (w.color(), f64::from(height));
+        // small ones can be seen too: the others share what is left
+        let room = (f64::from(width) - GAP * (parts.len() as f64 - 1.0) - LEAST * parts.len() as f64).max(0.0);
+        let sum: f64 = parts.iter().map(|p| p.0).sum::<f64>().max(f64::MIN_POSITIVE);
+        let mut x = 0.0;
+        for (share, used) in &parts {
+            let wide = LEAST + room * share / sum;
+            let fill = |wide: f64, alpha: f64| {
+                cr.set_source_rgba(c.red().into(), c.green().into(), c.blue().into(), alpha);
+                cr.rectangle(x, 0.0, wide, h);
+                let _ = cr.fill();
+            };
+            match used {
+                Some(u) => {
+                    fill(wide, 0.35);
+                    fill(wide * u.clamp(0.0, 1.0), 0.65);
+                }
+                None => fill(wide, 0.1),
+            }
+            x += wide + GAP;
+        }
+    });
+    adw::PreferencesRow::builder().activatable(false).focusable(false).child(&bar).build()
+}

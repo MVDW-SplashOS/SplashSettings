@@ -12,6 +12,7 @@ desktop, so it doesn't use GNOME Settings.
 | Appearance | dark style, accent colour, Reduced Animations and Reduced Graphics (`gsettings`; the last is SplashAdwaita's `com.splashos.desktop`) |
 | Desktop | the icons on the desktop, declared by SplashShell (`com.splashos.Shell`, see below) |
 | Devices | `/sys` and udev, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
+| Disks | udisks2 over D-Bus, `df` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
 | Accounts | who can log in and automatic login, `splash-users` (below); Google, for YouTube in Media: Surf shows Google's sign-in page |
@@ -105,6 +106,31 @@ Graphics cards and disk controllers keep their driver: the screen and the
 system depend on them. `splashos.devices=all` ignores the choices too.
 `splash-devices restart KEY` stops a driver and starts it again.
 
+## Disks
+
+The Disks page (`src/disks.rs`) shows every disk with its volumes, and mounts,
+renames, checks, formats, deletes and creates them, erases whole disks and
+ejects them. udisks2 does the work, so there is no root helper: a USB stick
+needs no password, a disk in the computer does. Only the file systems whose
+`mkfs` is in the image are offered (FAT32, ext4 and Btrfs now; exFAT and NTFS
+once their tools are).
+
+What SplashOS runs from is locked: everything mounted outside `/run/media`,
+`/media` and `/mnt`, the root of the kernel command line (it is below an
+overlay, udisks does not see it mounted), the boot manager, active swap,
+members of a RAID or LVM, and on the system's disk the EFI partition and
+everything with a SplashOS label. A disk with something locked cannot be
+erased. Right before a change the disks are read again, and nothing happens
+when it is not the same disk any more. Resizing and making encrypted volumes
+are not there yet.
+
+## Passwords
+
+polkit needs an agent to ask for a password and the desktop has none, so
+Settings is the agent for its own process (`src/polkit.rs`): for udisks and
+for its `pkexec` helpers. The password goes to polkit's own
+`polkit-agent-helper-1`, which checks it.
+
 ## System updates
 
 Settings reads `https://syspkg.splashos.com/update/<VERSION_ID>/latest.json`,
@@ -144,6 +170,14 @@ The BuildScripts package is `splash_settings`.
 ```sh
 cargo test --offline --lib
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a cargo test --offline --test gui
+```
+
+`tests/disks_live.rs` runs the Disks page's steps against the real udisks, on
+a disk image it makes itself. It needs root:
+
+```sh
+cargo test --offline --test disks_live --no-run
+run0 target/debug/.../disks_live-... --ignored --nocapture
 ```
 
 The GUI tests drive every panel against scripted system tools; `-- devices

@@ -24,6 +24,8 @@ const SUM: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc
 
 #[path = "../src/devices/fixture.rs"]
 mod fixture;
+#[path = "../src/disks/fixture.rs"]
+mod disk_fixture;
 
 struct Tmp(PathBuf);
 
@@ -69,6 +71,20 @@ struct World {
     /// actions of other apps that were run: "bus path action target"
     actions: Rc<std::cell::RefCell<Vec<String>>>,
     desktop: Rc<Desktop>,
+    udisks: Rc<Udisks>,
+}
+
+/// udisks: what it was told, and what it answers (else: done).
+#[derive(Default)]
+struct Udisks {
+    calls: std::cell::RefCell<Vec<splash_settings::disks::Step>>,
+    replies: std::cell::RefCell<Vec<Result<glib::Variant, String>>>,
+}
+
+impl Udisks {
+    fn methods(&self) -> Vec<&'static str> {
+        self.calls.take().iter().map(|c| c.method).collect()
+    }
 }
 
 /// The splash-displays plugin: `state` is what it says, `calls` what it was
@@ -154,11 +170,18 @@ fn world(name: &str) -> World {
     let desktop: Rc<Desktop> = Rc::default();
     let d = desktop.clone();
     let wayfire: splash_settings::wayfire::Call = Rc::new(move |method, data| d.call(method, data));
+    let udisks: Rc<Udisks> = Rc::default();
+    let u = udisks.clone();
+    let disk_call: splash_settings::disks::Call = Rc::new(move |step, done| {
+        u.calls.borrow_mut().push(step);
+        let reply = if u.replies.borrow().is_empty() { Ok(().to_variant()) } else { u.replies.borrow_mut().remove(0) };
+        glib::idle_add_local_once(move || done(reply));
+    });
     let advanced = splash_settings::advanced::Advanced::load(&tmp.path("home/settings.json"));
     // everything, for the pages; "simple" is the other view
     advanced.set(true);
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, advanced, devices: vec!["devices".into()], users: vec!["users".into()], root: tmp.path("root") });
-    World { sys, slow, cfg, tmp, actions, desktop }
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, udisks: disk_call, advanced, devices: vec!["devices".into()], users: vec!["users".into()], root: tmp.path("root") });
+    World { sys, slow, cfg, tmp, actions, desktop, udisks }
 }
 
 fn spin(what: &str, cond: impl Fn() -> bool) {
@@ -666,6 +689,175 @@ fn drivers(app: &adw::Application) {
     settle();
     assert!(d.rows.borrow().len() < many && d.groups.borrow().len() == 2);
     assert_eq!(row(CARD).title(), "Built-in Sound");
+    win.window.close();
+}
+
+fn disks(app: &adw::Application) {
+    use disk_fixture::{computer, Computer, CMDLINE, DF};
+    use splash_settings::panels::disks::{Disks, VolumeRow};
+    const BUS: &str = "busctl --json=short call org.freedesktop.UDisks2";
+    let w = world("disks");
+    let now = |c: &Computer| {
+        w.sys.first(BUS, Out::ok(&c.json()));
+    };
+    now(&computer());
+    w.sys.on("df -B1", Out::ok(DF)).file("/proc/cmdline", CMDLINE).command("mkfs.vfat").command("mkfs.ext4");
+    let win = open(app, &w, "disks");
+    let p = win.panel("disks").get::<Disks>();
+    let act = |device: &str, id: &str| {
+        let row = p.groups.borrow().iter().flat_map(|g| &g.volumes).find(|v| v.volume.device == device).and_then(|v| v.actions.iter().find(|a| a.0 == id)).unwrap_or_else(|| panic!("no {id} of {device}")).1.clone();
+        adw::prelude::ActionRowExt::activate(&row);
+    };
+    let actions = |device: &str| p.groups.borrow().iter().flat_map(|g| &g.volumes).find(|v| v.volume.device == device).map(|v: &VolumeRow| v.actions.iter().map(|a| a.0).collect::<Vec<_>>()).unwrap();
+    let answer = |r: &str| {
+        let q = p.question.borrow().clone().expect("a question");
+        spin("asked", || q.is_mapped());
+        settle();
+        q.emit_by_name_with_details::<()>("response", glib::Quark::from_str(r), &[&r]);
+        q.force_close();
+    };
+    let idle = || spin("done", || !p.busy.get());
+    let shown = || p.groups.borrow().iter().map(|g| (g.disk.name.clone(), g.volumes.len(), g.erase.is_visible(), g.eject.is_visible())).collect::<Vec<_>>();
+    assert_eq!(shown(), [("Fast <SSD>".into(), 5, false, false), ("New Disk".into(), 0, true, false), ("disk.img".into(), 1, true, false), ("Kingston DataTraveler".into(), 1, true, true)]);
+    // what the system needs has nothing to choose
+    assert!(actions("/dev/nvme0n1p3").is_empty() && actions("/dev/nvme0n1p4").is_empty());
+    assert_eq!(actions("/dev/nvme0n1p5"), ["mount", "rename", "check", "format", "delete"]);
+    assert_eq!(actions("/dev/sda1"), ["open", "unmount", "rename", "check", "format", "delete"]);
+    assert!(w.udisks.calls.borrow().is_empty(), "showing changes nothing");
+
+    // unmounting; refused
+    act("/dev/sda1", "unmount");
+    assert!(p.busy.get() && p.banner.is_revealed());
+    let mut c = computer();
+    c.mounts("sda1", &[]);
+    now(&c);
+    idle();
+    assert_eq!(w.udisks.methods(), ["Filesystem.Unmount"]);
+    assert!(!p.banner.is_revealed() && actions("/dev/sda1").contains(&"mount"));
+    now(&computer());
+    (win.panel("disks").refresh)();
+    w.udisks.replies.borrow_mut().push(Err("target is busy".into()));
+    act("/dev/sda1", "format");
+    let f = p.last_form.borrow().upgrade().expect("a form");
+    assert!(!f.dialog.is_response_enabled("ok") && !f.size.is_visible(), "asks first");
+    f.sure.set_active(true);
+    f.name.set_text("too long a name");
+    assert!(!f.dialog.is_response_enabled("ok") && f.problem.text().contains("11"));
+    f.name.set_text("PHOTOS");
+    assert!(f.dialog.is_response_enabled("ok"));
+    answer("ok");
+    idle();
+    assert_eq!(w.udisks.methods(), ["Filesystem.Unmount"], "not formatted while in use");
+
+    // cancelled; then done
+    act("/dev/sda1", "delete");
+    answer("cancel");
+    settle();
+    assert!(w.udisks.methods().is_empty());
+    act("/dev/sda1", "delete");
+    answer("ok");
+    idle();
+    assert_eq!(w.udisks.methods(), ["Filesystem.Unmount", "Partition.Delete"]);
+
+    // errors are repaired when somebody wants that
+    w.udisks.replies.borrow_mut().push(Ok((false,).to_variant()));
+    act("/dev/nvme0n1p5", "check");
+    idle();
+    assert_eq!(w.udisks.methods(), ["Filesystem.Check"]);
+    answer("ok");
+    idle();
+    assert_eq!(w.udisks.methods(), ["Filesystem.Repair"]);
+
+    act("/dev/sda1", "rename");
+    answer("ok");
+    idle();
+    assert_eq!(w.udisks.methods(), ["Filesystem.Unmount", "Filesystem.SetLabel", "Filesystem.Mount"]);
+
+    // part of the free space, and all of it
+    let new = |size: Option<f64>| {
+        let b = p.groups.borrow()[3].free[0].1.clone();
+        b.emit_clicked();
+        let f = p.last_form.borrow().upgrade().expect("a form");
+        assert!(f.size.is_visible() && f.dialog.is_response_enabled("ok"));
+        if let Some(s) = size {
+            f.size.set_value(s);
+        }
+        answer("ok");
+        idle();
+        let calls = w.udisks.calls.take();
+        assert_eq!((calls.len(), calls[0].method), (1, "PartitionTable.CreatePartitionAndFormat"));
+        calls[0].params.child_value(1).get::<u64>().unwrap()
+    };
+    assert_eq!(new(Some(2.0)), (2_000_000_000 >> 20) << 20);
+    assert_eq!(new(None), (8 << 30) - (1 << 20));
+
+    // another stick in the same place, between the question and the answer
+    let erase = p.groups.borrow()[3].erase.clone();
+    erase.emit_clicked();
+    p.last_form.borrow().upgrade().unwrap().sure.set_active(true);
+    let mut c = computer();
+    c.set(disk_fixture::STICK, "Drive", &[("Serial", json!("K2"))]);
+    now(&c);
+    answer("ok");
+    settle();
+    assert!(w.udisks.methods().is_empty() && !p.busy.get(), "not the one that was meant");
+    let erase = p.groups.borrow()[3].erase.clone();
+    erase.emit_clicked();
+    p.last_form.borrow().upgrade().unwrap().sure.set_active(true);
+    answer("ok");
+    idle();
+    assert_eq!(w.udisks.methods(), ["Filesystem.Unmount", "Block.Format", "PartitionTable.CreatePartitionAndFormat"]);
+    let eject = p.groups.borrow()[3].eject.clone();
+    eject.emit_clicked();
+    idle();
+    assert_eq!(w.udisks.methods(), ["Filesystem.Unmount", "Drive.PowerOff"]);
+
+    // simple: no images, small partitions, free space
+    win.advanced.set_active(false);
+    settle();
+    assert_eq!(shown(), [("Fast <SSD>".into(), 3, false, false), ("New Disk".into(), 0, true, false), ("Kingston DataTraveler".into(), 1, true, true)]);
+    assert!(p.groups.borrow().iter().all(|g| g.free.is_empty()));
+    assert_eq!(actions("/dev/sda1"), ["open", "unmount", "rename", "format"]);
+
+    // a volume stays open; without udisks the page says so
+    p.groups.borrow()[2].volumes[0].row.set_expanded(true);
+    let mut c = computer();
+    c.mounts("sda1", &[]);
+    now(&c);
+    w.sys.file("/proc/self/mountinfo", "changed");
+    spin("noticed", || actions("/dev/sda1").contains(&"mount"));
+    assert!(p.groups.borrow()[2].volumes[0].row.is_expanded());
+    w.sys.first(BUS, Out::fail("gone"));
+    (win.panel("disks").refresh)();
+    assert!(p.groups.borrow().is_empty());
+    win.window.close();
+}
+
+fn password(app: &adw::Application) {
+    use splash_settings::polkit::Question;
+    let w = world("password");
+    let win = open(app, &w, "disks");
+    let ask = |wrong: bool, text: &str, r: &'static str| {
+        let q = Question::new("To erase <a disk>", "Max <W>", wrong);
+        let (dialog, password) = (q.dialog.clone(), q.password.clone());
+        assert_eq!((password.title().as_str(), dialog.body().as_str()), ("Password of Max &lt;W&gt;", "To erase <a disk>"));
+        let said: Rc<std::cell::RefCell<Option<Option<String>>>> = Rc::default();
+        let (s, over) = (said.clone(), win.window.clone());
+        glib::spawn_future_local(async move {
+            let a = q.answer(over.upcast_ref()).await;
+            s.replace(Some(a));
+        });
+        spin("asked", || dialog.is_mapped());
+        settle();
+        password.set_text(text);
+        dialog.emit_by_name_with_details::<()>("response", glib::Quark::from_str(r), &[&r]);
+        dialog.force_close();
+        spin("answered", || said.borrow().is_some());
+        assert_eq!(password.text(), "", "not kept");
+        said.take().unwrap()
+    };
+    assert_eq!(ask(false, "a b", "ok"), Some("a b".into()));
+    assert_eq!(ask(true, "a b", "cancel"), None);
     win.window.close();
 }
 
@@ -1445,13 +1637,15 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 18] = [
+        let scenarios: [(&str, Scenario); 20] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
             ("displays", displays),
             ("devices", devices),
             ("drivers", drivers),
+            ("disks", disks),
+            ("password", password),
             ("simple view", simple),
             ("appearance", appearance),
             ("date & time, about", datetime_and_about),

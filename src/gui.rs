@@ -38,6 +38,8 @@ pub struct Config {
     pub activate: panels::apps::Activate,
     /// calls the compositor (the Displays panel)
     pub wayfire: crate::wayfire::Call,
+    /// calls udisks (the Disks panel)
+    pub udisks: crate::disks::Call,
     /// simple or advanced view
     pub advanced: crate::advanced::Advanced,
     /// the root helper of the Devices panel
@@ -99,7 +101,7 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
         let advanced = crate::advanced::Advanced::from_sys(&*sys);
-        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), advanced, devices, users, root: "/".into() }
+        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), udisks: crate::disks::real(), advanced, devices, users, root: "/".into() }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {
@@ -179,6 +181,18 @@ pub fn run(cfg: impl Fn() -> Config + 'static) -> glib::ExitCode {
     }));
     app.add_action(&show_panel);
     app.connect_activate(move |app| window(app).window.present());
+
+    // passwords are asked for in the window
+    let a = app.clone();
+    app.connect_startup(move |_| {
+        let app = a.downgrade();
+        glib::spawn_future_local(async move {
+            let over = move || app.upgrade()?.active_window().and_upcast::<gtk::Widget>();
+            if let Err(e) = crate::polkit::serve(over).await {
+                eprintln!("splash-settings: cannot ask for passwords: {e}");
+            }
+        });
+    });
 
     if !service {
         if let Err(e) = app.register(None::<&gio::Cancellable>) {
