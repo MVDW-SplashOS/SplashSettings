@@ -11,6 +11,7 @@ pub mod osrelease;
 pub mod sys;
 pub mod units;
 pub mod update;
+pub mod users;
 pub mod wayfire;
 pub mod gui;
 pub mod panels;

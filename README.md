@@ -14,7 +14,7 @@ desktop, so it doesn't use GNOME Settings.
 | Devices | `/sys` and udev, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
-| Accounts | Google, for YouTube in Media; Surf shows Google's sign-in page |
+| Accounts | who can log in and automatic login, `splash-users` (below); Google, for YouTube in Media: Surf shows Google's sign-in page |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
 | About | `hostnamectl`, `/proc` |
 | Apps | the settings other apps declare (below) |
@@ -43,7 +43,22 @@ a Settings that is already running. Apps open a panel over D-Bus: the action
 `show-panel` on `com.splashos.Settings`, which is D-Bus activatable
 (`data/com.splashos.Settings.service`).
 
-## Accounts
+## People and automatic login
+
+The Accounts page adds, changes and removes the accounts of this computer
+through the root helper `splash-users` (pkexec; it always asks for an
+administrator's password). `/etc` is a volatile overlay, so after each change
+the regular accounts, with their password hashes, are saved in
+`/var/lib/splashos/users/users.json` (root only). `splash-users.service` puts
+them back at boot, before anybody can log in; when the file is damaged the
+image's own accounts stay. A password changed with `passwd` is not saved.
+
+Automatic login is greetd's `[initial_session]`: only for the first session
+after the start, logging out shows the login screen. The last administrator
+and accounts that are logged in cannot be removed. Files that were kept go
+back to the account when the same login name is added again.
+
+## Online accounts
 
 The Accounts page signs in to Google in a window of Surf
 (`surf-browser --sign-in=FILE`). `splash-accounts` hands the YouTube session
@@ -114,9 +129,10 @@ An image or patch can also be installed from a file.
 cargo build --release --offline     # crates are vendored (vendor/)
 ```
 
-It installs `splash-settings`, `splash-accounts`, `splash-update` and `splash-devices`, plus the files in `data/`:
+It installs `splash-settings`, `splash-accounts`, `splash-users`, `splash-update` and `splash-devices`, plus the files in `data/`:
 - the desktop entry and the D-Bus service files
-- the polkit actions for `splash-update` and `splash-devices`
+- the polkit actions for `splash-update`, `splash-devices` and `splash-users`
+- the service that puts the accounts back at boot
 - the udev rule and the service that keep devices off
 - rules that let administrators at the computer update, switch devices,
   set the time and rename it without a password

@@ -19,9 +19,13 @@ pub const APP_ID: &str = "com.splashos.Settings";
 /// Runs a command line off the main thread, then calls back on it.
 pub type Spawn = Rc<dyn Fn(Vec<String>, Box<dyn FnOnce(Out)>)>;
 
+/// The same with text for its stdin (a password: not in the process list).
+pub type SpawnInput = Rc<dyn Fn(Vec<String>, String, Box<dyn FnOnce(Out)>)>;
+
 pub struct Config {
     pub sys: Rc<dyn Sys>,
     pub spawn: Spawn,
+    pub spawn_input: SpawnInput,
     /// the update helper, as root (pkexec splash-update)
     pub helper: Vec<String>,
     /// the download tool (curl compatible: -fL -C - -o FILE URL)
@@ -38,6 +42,8 @@ pub struct Config {
     pub advanced: crate::advanced::Advanced,
     /// the root helper of the Devices panel
     pub devices: Vec<String>,
+    /// the root helper for the accounts
+    pub users: Vec<String>,
     /// where /sys, /proc and /var are ("/")
     pub root: PathBuf,
 }
@@ -59,6 +65,20 @@ pub fn real_spawn() -> Spawn {
     })
 }
 
+pub fn real_spawn_input() -> SpawnInput {
+    Rc::new(|argv, input, done| {
+        glib::spawn_future_local(async move {
+            let out = gio::spawn_blocking(move || {
+                let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+                RealSys::patient().run_input(&argv[0], &args, &input)
+            })
+            .await
+            .unwrap_or_else(|_| Out::fail("the command crashed"));
+            done(out);
+        });
+    })
+}
+
 fn words(s: &str) -> Vec<String> {
     s.split_whitespace().map(String::from).collect()
 }
@@ -69,6 +89,7 @@ impl Config {
     pub fn from_env(sys: Rc<dyn Sys>, spawn: Spawn) -> Config {
         let helper = words(&sys.env("SPLASH_SETTINGS_HELPER").unwrap_or_else(|| "pkexec /usr/bin/splash-update".into()));
         let devices = words(&sys.env("SPLASH_SETTINGS_DEVICES").unwrap_or_else(|| "pkexec /usr/bin/splash-devices".into()));
+        let users = words(&sys.env("SPLASH_SETTINGS_USERS").unwrap_or_else(|| "pkexec /usr/bin/splash-users".into()));
         let curl = sys.env("SPLASH_SETTINGS_CURL").unwrap_or_else(|| "curl".into());
         let reboot = words(&sys.env("SPLASH_SETTINGS_REBOOT").unwrap_or_else(|| "systemctl reboot".into()));
         let cache = sys
@@ -78,7 +99,7 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
         let advanced = crate::advanced::Advanced::from_sys(&*sys);
-        Config { sys, spawn, helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), advanced, devices, root: "/".into() }
+        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), advanced, devices, users, root: "/".into() }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {

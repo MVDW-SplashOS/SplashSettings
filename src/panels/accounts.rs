@@ -1,4 +1,5 @@
-//! Accounts: signing in to Google, for the YouTube recommendations in Media
+//! Accounts: the people who can log in (src/panels/users.rs), and signing in
+//! to Google, for the YouTube recommendations in Media
 //! Player. Surf (`surf-browser --sign-in=FILE`) shows Google's own page and
 //! leaves the session in FILE; Settings never sees a password. Signing out
 //! deletes the file. Apps get the session from splash-accounts
@@ -7,6 +8,7 @@
 use crate::accounts::{Grant, Store};
 use crate::appsettings::Dirs;
 use crate::gui::{self, Config};
+use crate::panels::users::People;
 use adw::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
@@ -23,6 +25,7 @@ pub struct Accounts {
     cfg: Rc<Config>,
     me: Weak<Accounts>,
     pub page: adw::NavigationPage,
+    pub people: Rc<People>,
     pub google: adw::ActionRow,
     pub sign_in: gtk::Button,
     pub sign_out: gtk::Button,
@@ -38,6 +41,9 @@ pub struct Accounts {
 impl Accounts {
     pub fn new(cfg: &Rc<Config>) -> Rc<Accounts> {
         let content = adw::PreferencesPage::new();
+        let people = People::new(cfg);
+        content.add(&people.group);
+        content.add(&people.login);
         let group = gui::group("Online Accounts", EXPLAIN);
         let google = adw::ActionRow::builder().title("Google").build();
         google.add_prefix(&gtk::Image::from_icon_name("avatar-default-symbolic"));
@@ -56,7 +62,7 @@ impl Accounts {
         content.add(&more);
         let page = gui::page("Accounts", &content, None);
         let store = Store::new(&Dirs::from_sys(&*cfg.sys));
-        let a = Rc::new_cyclic(|me| Accounts { cfg: cfg.clone(), me: me.clone(), page, google, sign_in, sign_out, devices, session: store.session(), store, apps, grants: RefCell::default(), busy: Cell::new(false) });
+        let a = Rc::new_cyclic(|me| Accounts { cfg: cfg.clone(), me: me.clone(), page, people, google, sign_in, sign_out, devices, session: store.session(), store, apps, grants: RefCell::default(), busy: Cell::new(false) });
         let me = a.me.clone();
         a.sign_in.connect_clicked(move |_| {
             if let Some(a) = me.upgrade() {
@@ -77,6 +83,7 @@ impl Accounts {
     }
 
     pub fn refresh(&self) {
+        self.people.refresh();
         let signed_in = self.session.is_file();
         let browser = self.cfg.sys.which("surf-browser");
         self.google.set_subtitle(match (signed_in, self.busy.get(), browser) {

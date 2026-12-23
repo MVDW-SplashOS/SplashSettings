@@ -135,6 +135,12 @@ fn world(name: &str) -> World {
         let out = s.run(&argv[0], &args);
         glib::idle_add_local_once(move || done(out));
     });
+    let s = slow.clone();
+    let spawn_input: gui::SpawnInput = Rc::new(move |argv: Vec<String>, input: String, done: Box<dyn FnOnce(Out)>| {
+        let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        let out = s.run_input(&argv[0], &args, &input);
+        glib::idle_add_local_once(move || done(out));
+    });
     let curl = tmp.script("curl", CURL);
     // apps (and their settings) only from the test's own folders
     sys.set_env("HOME", &tmp.path("home").to_string_lossy());
@@ -151,7 +157,7 @@ fn world(name: &str) -> World {
     let advanced = splash_settings::advanced::Advanced::load(&tmp.path("home/settings.json"));
     // everything, for the pages; "simple" is the other view
     advanced.set(true);
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, advanced, devices: vec!["devices".into()], root: tmp.path("root") });
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, advanced, devices: vec!["devices".into()], users: vec!["users".into()], root: tmp.path("root") });
     World { sys, slow, cfg, tmp, actions, desktop }
 }
 
@@ -834,6 +840,113 @@ fn accounts(app: &adw::Application) {
     win.window.close();
 }
 
+/// Who can log in: adding, changing and removing, and automatic login.
+fn people(app: &adw::Application) {
+    let w = world("people");
+    let passwd = "root:x:0:0::/root:/bin/bash\nsplash:x:1000:1000:SplashOS User:/home/splash:/bin/bash\n";
+    let greetd = "[default_session]\nuser = \"greeter\"\n";
+    w.sys.file("/etc/passwd", passwd).file("/etc/group", "wheel:x:97:splash\n").file("/etc/greetd/config.toml", greetd).set_env("USER", "splash");
+    let win = open(app, &w, "accounts");
+    let p = win.panel("accounts").get::<Accounts>().people.clone();
+    let refresh = || (win.panel("accounts").refresh)();
+    let answer = |r: &str| {
+        let d = win.window.visible_dialog().and_downcast::<adw::AlertDialog>().expect("a question");
+        d.emit_by_name_with_details::<()>("response", glib::Quark::from_str(r), &[&r]);
+        d.force_close();
+    };
+    {
+        let rows = p.rows.borrow();
+        assert_eq!((rows.len(), rows[0].row.title().as_str(), rows[0].row.subtitle().as_str()), (1, "SplashOS User", "splash · Administrator · You"));
+        // yourself and the only administrator stay
+        assert!(!rows[0].remove.is_sensitive() && !rows[0].admin.is_sensitive());
+    }
+    assert_eq!((p.auto.selected(), p.auto.model().unwrap().n_items()), (0, 2));
+    assert!(w.slow.calls.borrow().is_empty(), "showing changes nothing");
+
+    // a new one
+    let f = p.form(None);
+    let enabled = || f.dialog.is_response_enabled("ok");
+    assert!(!enabled());
+    f.full.set_text("Max Tester");
+    assert_eq!(f.name.text(), "max");
+    f.password.set_text("secret");
+    assert!(!enabled() && f.problem.text().contains("8 characters"));
+    f.password.set_text("secret pass");
+    assert!(!enabled() && f.problem.text().contains("not the same"));
+    f.again.set_text("secret pass");
+    assert!(enabled());
+    f.name.set_text("splash");
+    assert!(!enabled() && f.problem.text().contains("in use"));
+    f.name.set_text("maxt");
+    f.full.set_text("Max Other");
+    assert_eq!(f.name.text(), "maxt", "typed names stay");
+    f.admin.set_active(true);
+    settle();
+    w.sys.file("/etc/passwd", &format!("{passwd}maxt:x:1001:1001:Max Other:/home/maxt:/bin/bash\n")).file("/etc/group", "wheel:x:97:splash,maxt\n");
+    answer("ok");
+    spin("added", || p.rows.borrow().len() == 2);
+    assert_eq!(w.slow.calls.borrow().as_slice(), ["users add maxt Max Other --admin"]);
+    assert_eq!(w.slow.inputs.borrow().as_slice(), ["secret pass\n"]);
+    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+        settle();
+        let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("people.png")).status();
+    }
+
+    // automatic login; a refusal puts it back
+    w.slow.once("users autologin", Out::fail("Error executing command as another user: Not authorized"));
+    p.auto.set_selected(1);
+    assert!(!p.group.is_sensitive());
+    spin("refused", || p.group.is_sensitive());
+    assert_eq!(p.auto.selected(), 0);
+    w.sys.file("/etc/greetd/config.toml", &format!("{greetd}[initial_session]\nuser = \"splash\"\n"));
+    p.auto.set_selected(2);
+    assert!(w.slow.ran("users autologin splash"));
+    spin("on", || p.group.is_sensitive());
+    assert_eq!(p.auto.selected(), 2);
+    w.sys.file("/etc/greetd/config.toml", greetd);
+    p.auto.set_selected(0);
+    spin("off", || p.group.is_sensitive());
+    assert!(w.slow.ran("users autologin --off"));
+
+    // (sorted: maxt, splash) no longer an administrator, another password
+    w.sys.file("/etc/group", "wheel:x:97:splash\n");
+    let admin = p.rows.borrow()[0].admin.clone();
+    admin.set_active(false);
+    spin("no administrator", || p.group.is_sensitive());
+    assert!(w.slow.ran("users admin maxt off"));
+    let user = p.rows.borrow()[0].user.clone();
+    let f = p.form(Some(&user));
+    assert!(!f.full.is_visible() && !f.admin.is_visible());
+    f.password.set_text("another one");
+    f.again.set_text("another one");
+    settle();
+    answer("ok");
+    spin("changed", || p.group.is_sensitive());
+    assert!(w.slow.ran("users password maxt") && w.slow.inputs.borrow().last().unwrap() == "another one\n");
+
+    // away, after the question
+    let calls = || w.slow.calls.borrow().iter().filter(|c| c.starts_with("users remove")).cloned().collect::<Vec<_>>();
+    let remove = || p.rows.borrow()[0].remove.clone().emit_clicked();
+    remove();
+    settle();
+    answer("cancel");
+    assert!(calls().is_empty());
+    w.slow.once("users remove", Out::fail("splash-users: This account is logged in. Log it out first"));
+    remove();
+    settle();
+    answer("keep");
+    spin("not removed", || p.group.is_sensitive());
+    assert_eq!(p.rows.borrow().len(), 2);
+    remove();
+    settle();
+    w.sys.file("/etc/passwd", passwd);
+    answer("delete");
+    spin("removed", || p.rows.borrow().len() == 1);
+    assert_eq!(calls(), ["users remove maxt", "users remove maxt --delete-files"]);
+    refresh();
+    win.window.close();
+}
+
 /// An app (gdbus) asks the service on a bus of its own.
 fn accounts_service(_: &adw::Application) {
     use splash_settings::accounts::{self, Answer, Store};
@@ -1304,7 +1417,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 17] = [
+        let scenarios: [(&str, Scenario); 18] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -1319,6 +1432,7 @@ fn main() {
             ("updates without curl", updates_no_curl),
             ("privacy", privacy),
             ("accounts", accounts),
+            ("people", people),
             ("the accounts service", accounts_service),
             ("settings of apps", app_settings),
             ("desktop", desktop),

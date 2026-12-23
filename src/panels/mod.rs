@@ -2,6 +2,7 @@
 
 pub mod about;
 pub mod accounts;
+pub mod users;
 pub mod apps;
 pub mod appearance;
 pub mod bluetooth;

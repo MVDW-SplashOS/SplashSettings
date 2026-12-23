@@ -1,0 +1,14 @@
+[Unit]
+Description=Accounts and automatic login from Settings
+RequiresMountsFor=/var/lib/splashos
+After=local-fs.target
+Before=systemd-user-sessions.service greetd.service display-manager.service accounts-daemon.service
+ConditionPathExists=/var/lib/splashos/users/users.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/splash-users apply
+
+[Install]
+WantedBy=multi-user.target
