@@ -268,6 +268,12 @@ impl FakeSys {
         self
     }
 
+    /// No longer there.
+    pub fn no_file(&self, path: &str) -> &Self {
+        self.files.borrow_mut().remove(path);
+        self
+    }
+
     pub fn path(&self, path: &str) -> &Self {
         self.paths.borrow_mut().insert(path.into());
         self

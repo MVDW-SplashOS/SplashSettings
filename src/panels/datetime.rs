@@ -1,6 +1,7 @@
 //! Date & Time: network time and the time zone (systemd-timedated through
 //! timedatectl; polkit lets active local administrators change both).
 
+use super::keys::{combo, switch, Keys};
 use crate::gui::{self, Config};
 use adw::prelude::*;
 use std::cell::RefCell;
@@ -8,11 +9,13 @@ use std::rc::{Rc, Weak};
 
 pub struct DateTime {
     cfg: Rc<Config>,
+    keys: Rc<Keys>,
     me: Weak<DateTime>,
     pub page: adw::NavigationPage,
     pub now: adw::ActionRow,
     pub ntp: adw::SwitchRow,
     pub zone: adw::ComboRow,
+    pub format: adw::ComboRow,
     pub zones: RefCell<Vec<String>>,
     syncing: std::cell::Cell<bool>,
 }
@@ -38,8 +41,20 @@ impl DateTime {
         g.add(&ntp);
         g.add(&zone);
         content.add(&g);
+        let keys = Keys::new(cfg);
+        let clock = gui::group("Clock in the Top Bar", "");
+        let format = combo("Time Format", "");
+        const SCHEMA: &str = "org.gnome.desktop.interface";
+        keys.combo(&format, SCHEMA, "clock-format", &[("24h".to_variant(), "24-Hour"), ("12h".to_variant(), "AM / PM")]);
+        clock.add(&format);
+        for (title, key) in [("Day of the Week", "clock-show-weekday"), ("Date", "clock-show-date"), ("Seconds", "clock-show-seconds")] {
+            let r = switch(title, "");
+            keys.switch(&r, SCHEMA, key, true);
+            clock.add(&r);
+        }
+        content.add(&clock);
         let page = gui::page("Date & Time", &content, None);
-        let d = Rc::new_cyclic(|me| DateTime { cfg: cfg.clone(), me: me.clone(), page, now, ntp, zone, zones: RefCell::new(Vec::new()), syncing: Default::default() });
+        let d = Rc::new_cyclic(|me| DateTime { cfg: cfg.clone(), keys, me: me.clone(), page, now, ntp, zone, format, zones: RefCell::new(Vec::new()), syncing: Default::default() });
         let me = d.me.clone();
         d.ntp.connect_active_notify(move |s| {
             let Some(d) = me.upgrade() else { return };
@@ -73,6 +88,7 @@ impl DateTime {
     }
 
     pub fn refresh(&self) {
+        self.keys.refresh();
         let sys = &self.cfg.sys;
         let show = sys.run("timedatectl", &["show", "-p", "Timezone", "-p", "NTP", "-p", "TimeUSec"]);
         let get = |k: &str| show.stdout.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).unwrap_or("").to_string();

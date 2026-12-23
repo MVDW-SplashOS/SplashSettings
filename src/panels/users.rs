@@ -5,13 +5,15 @@
 
 use crate::gui::{self, Config};
 use crate::sys::Out;
-use crate::users::{autologin, full_problem, list, name_problem, password_problem, suggest, User};
+use crate::users::{autologin, full_problem, list, name_problem, password_problem, suggest, User, NOT_ASKED};
 use adw::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 const AUTO: &str = "Without a password when the computer starts. Anybody who turns it on gets into this account.";
+const ASK: &str = "Before changes to the system, here and in a terminal";
+const NOT_ASK: &str = "Off: every program an administrator runs can change the system";
 
 /// The rows of one account.
 pub struct UserRow {
@@ -29,9 +31,12 @@ pub struct People {
     pub login: adw::PreferencesGroup,
     pub add: gtk::Button,
     pub auto: adw::ComboRow,
+    /// are administrators asked for their password?
+    pub ask: adw::SwitchRow,
     pub rows: RefCell<Vec<UserRow>>,
-    /// what is shown: the users and who is logged in automatically
-    shown: RefCell<Option<(Vec<User>, Option<String>)>>,
+    /// what is shown: the users, who is logged in automatically, and whether
+    /// administrators are asked for their password
+    shown: RefCell<Option<(Vec<User>, Option<String>, bool)>>,
     /// the rows are being set, nobody is choosing something
     filling: Cell<bool>,
     busy: Cell<bool>,
@@ -56,7 +61,9 @@ impl People {
         let login = gui::group("", "");
         let auto = adw::ComboRow::builder().title("Log In Automatically").subtitle(AUTO).build();
         login.add(&auto);
-        let p = Rc::new_cyclic(|me| People { cfg: cfg.clone(), me: me.clone(), group, login, add, auto, rows: RefCell::default(), shown: RefCell::default(), filling: Cell::new(false), busy: Cell::new(false) });
+        let ask = adw::SwitchRow::builder().title("Ask for the Administrator Password").subtitle(ASK).active(true).build();
+        login.add(&ask);
+        let p = Rc::new_cyclic(|me| People { cfg: cfg.clone(), me: me.clone(), group, login, add, auto, ask, rows: RefCell::default(), shown: RefCell::default(), filling: Cell::new(false), busy: Cell::new(false) });
         let me = p.me.clone();
         p.add.connect_clicked(move |_| {
             if let Some(p) = me.upgrade() {
@@ -69,12 +76,21 @@ impl People {
             let user = (row.selected() as usize).checked_sub(1).and_then(|i| p.rows.borrow().get(i).map(|r| r.user.name.clone()));
             p.change(&["autologin", user.as_deref().unwrap_or("--off")], None, "");
         });
+        let me = p.me.clone();
+        p.ask.connect_active_notify(move |s| {
+            let Some(p) = me.upgrade().filter(|p| !p.filling.get()) else { return };
+            if s.is_active() {
+                p.change(&["ask", "on"], None, "");
+            } else {
+                p.ask_no_password();
+            }
+        });
         p
     }
 
     pub fn refresh(&self) {
         let read = |f: &str| self.cfg.sys.read(f).unwrap_or_default();
-        let now = (list(&read("/etc/passwd"), &read("/etc/group")), autologin(&read("/etc/greetd/config.toml")));
+        let now = (list(&read("/etc/passwd"), &read("/etc/group")), autologin(&read("/etc/greetd/config.toml")), !self.cfg.sys.exists(NOT_ASKED));
         if self.shown.borrow().as_ref() == Some(&now) {
             return;
         }
@@ -93,6 +109,8 @@ impl People {
         self.auto.set_model(Some(&gtk::StringList::new(&names)));
         let at = now.1.as_ref().and_then(|a| now.0.iter().position(|u| u.name == *a)).map_or(0, |i| i + 1);
         self.auto.set_selected(at as u32);
+        self.ask.set_active(now.2);
+        self.ask.set_subtitle(if now.2 { ASK } else { NOT_ASK });
         self.filling.set(false);
         self.shown.replace(Some(now));
     }
@@ -251,6 +269,28 @@ impl People {
         });
         f.dialog.present(Some(&self.group));
         f
+    }
+
+    /// Switched off: first say what that means.
+    fn ask_no_password(&self) {
+        let body = "Administrators, and every program they run, can then change the whole system, other accounts and disks without anybody being asked. This is also so for run0 and sudo in a terminal, and over a remote connection.\n\nLogging in and unlocking the screen still take the password.";
+        let d = adw::AlertDialog::new(Some("Stop Asking for the Password?"), Some(body));
+        d.add_responses(&[("cancel", "Cancel"), ("off", "Stop Asking")]);
+        d.set_response_appearance("off", adw::ResponseAppearance::Destructive);
+        d.set_close_response("cancel");
+        d.set_default_response(Some("cancel"));
+        let me = self.me.clone();
+        d.connect_response(None, move |_, r| {
+            let Some(p) = me.upgrade() else { return };
+            if r == "off" {
+                p.change(&["ask", "off"], None, "Administrators are no longer asked for a password");
+            } else {
+                // the switch goes back
+                p.shown.take();
+                p.refresh();
+            }
+        });
+        d.present(Some(&self.group));
     }
 
     fn ask_remove(&self, u: &User) {

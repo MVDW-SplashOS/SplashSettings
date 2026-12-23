@@ -64,6 +64,15 @@ after the start, logging out shows the login screen. The last administrator
 and accounts that are logged in cannot be removed. Files that were kept go
 back to the account when the same login name is added again.
 
+**Ask for the Administrator Password** (same page) switched off runs
+`splash-users ask off`. That writes a polkit rule that says yes to everybody in
+`wheel`, for every action: Settings, `pkexec`, `run0`, disks. sudo is not in the
+image; when `/etc/sudoers.d` is there, it gets a `NOPASSWD` rule too. The choice
+is the file `/var/lib/splashos/no-admin-password`, from which
+`splash-users.service` writes the rules again at every start. `su` asks for
+root's own password and is not changed. To undo it without Settings:
+`run0 splash-users ask on`.
+
 ## System settings after a restart
 
 The device name, the time zone, automatic time and the keyboard of the login

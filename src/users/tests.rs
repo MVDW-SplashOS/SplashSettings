@@ -183,3 +183,44 @@ fn boot() {
     assert_eq!(t.go(&["apply"], "").0, 1);
     assert!(t.1.calls.borrow().is_empty(), "{:?}", t.1.calls.borrow());
 }
+
+#[test]
+fn not_asked() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T::new("ask");
+    let there = |f: &str| t.0.join(f).exists();
+    let flag = NOT_ASKED.trim_start_matches('/');
+    // nowhere to put the rule: nothing says it worked
+    assert!(t.go(&["ask", "off"], "").1.contains("password") && !there(flag));
+
+    std::fs::create_dir_all(t.0.join("etc/polkit-1/rules.d")).unwrap();
+    assert_eq!(t.go(&["ask", "off"], ""), (0, String::new()));
+    // sudo is not in the image: nothing for it
+    assert!(there(flag) && t.read(POLKIT).contains("wheel") && !there("etc/sudoers.d"));
+
+    // the next start has the image's /etc, here with sudo
+    std::fs::remove_file(t.0.join(POLKIT)).unwrap();
+    std::fs::create_dir_all(t.0.join("etc/sudoers.d")).unwrap();
+    assert_eq!(t.go(&["apply"], "").0, 0);
+    assert!(there(POLKIT) && t.read(SUDO).ends_with("%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n"));
+    let mode = |f: &str| std::fs::metadata(t.0.join(f)).unwrap().permissions().mode() & 0o777;
+    // (polkitd is not root, and Settings neither)
+    assert_eq!((mode(POLKIT), mode(SUDO), mode(flag)), (0o644, 0o440, 0o644));
+
+    // also with damaged accounts, which are still reported
+    std::fs::remove_file(t.0.join(POLKIT)).unwrap();
+    std::fs::create_dir_all(t.0.join("var/lib/splashos/users")).unwrap();
+    t.write("var/lib/splashos/users/users.json", "{");
+    assert_eq!(t.go(&["apply"], "").0, 1);
+    assert!(there(POLKIT));
+    std::fs::remove_file(t.0.join("var/lib/splashos/users/users.json")).unwrap();
+
+    // asked again, twice is fine, and the next start writes nothing
+    for _ in 0..2 {
+        assert_eq!(t.go(&["ask", "on"], "").0, 0);
+        assert!(!there(POLKIT) && !there(SUDO) && !there(flag));
+    }
+    assert_eq!(t.go(&["apply"], "").0, 0);
+    assert!(!there(POLKIT));
+    assert_eq!((t.go(&["ask"], "").0, t.go(&["ask", "maybe"], "").0), (2, 2));
+}

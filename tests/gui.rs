@@ -1101,10 +1101,13 @@ fn people(app: &adw::Application) {
     spin("added", || p.rows.borrow().len() == 2);
     assert_eq!(w.slow.calls.borrow().as_slice(), ["users add maxt Max Other --admin"]);
     assert_eq!(w.slow.inputs.borrow().as_slice(), ["secret pass\n"]);
-    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
-        settle();
-        let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("people.png")).status();
-    }
+    let shot = |name: &str| {
+        if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+            settle();
+            let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join(format!("{name}.png"))).status();
+        }
+    };
+    shot("people");
 
     // automatic login; a refusal puts it back
     w.slow.once("users autologin", Out::fail("Error executing command as another user: Not authorized"));
@@ -1121,6 +1124,36 @@ fn people(app: &adw::Application) {
     p.auto.set_selected(0);
     spin("off", || p.group.is_sensitive());
     assert!(w.slow.ran("users autologin --off"));
+
+    // no more questions for a password, but one about that first
+    let asked = || w.slow.calls.borrow().iter().filter(|c| c.starts_with("users ask")).cloned().collect::<Vec<_>>();
+    assert!(p.ask.is_active());
+    p.ask.set_active(false);
+    settle();
+    shot("ask-password");
+    answer("cancel");
+    assert!(p.ask.is_active() && asked().is_empty());
+    // the password was not typed
+    w.slow.once("users ask", Out::fail("Error executing command as another user: Not authorized"));
+    p.ask.set_active(false);
+    settle();
+    answer("off");
+    spin("refused", || p.group.is_sensitive());
+    assert!(p.ask.is_active());
+    w.sys.file(splash_settings::users::NOT_ASKED, "");
+    p.ask.set_active(false);
+    settle();
+    answer("off");
+    spin("not asked", || p.group.is_sensitive());
+    assert!(!p.ask.is_active() && p.ask.subtitle().unwrap().starts_with("Off"));
+    settle();
+    shot("not-asked");
+    // back on without a question
+    w.sys.no_file(splash_settings::users::NOT_ASKED);
+    p.ask.set_active(true);
+    spin("asked", || p.group.is_sensitive());
+    assert!(p.ask.is_active());
+    assert_eq!(asked(), ["users ask off", "users ask off", "users ask on"]);
 
     // (sorted: maxt, splash) no longer an administrator, another password
     w.sys.file("/etc/group", "wheel:x:97:splash\n");

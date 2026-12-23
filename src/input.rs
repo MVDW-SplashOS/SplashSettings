@@ -22,17 +22,26 @@ pub type Source = (String, String);
 
 // ---- gsettings ------------------------------------------------------------------
 
-/// The keys of a schema and their values.
+/// The keys of a schema (or "schema:/path/") and their values.
 pub struct Values(HashMap<String, String>);
 
 impl Values {
     pub fn read(sys: &dyn Sys, schema: &str) -> Values {
         let out = sys.run("gsettings", &["list-recursively", schema]);
-        Values(out.stdout.lines().filter_map(|l| l.strip_prefix(schema)?.trim_start().split_once(' ')).map(|(k, v)| (k.into(), v.trim().into())).collect())
+        let name = schema.split(':').next().unwrap_or(schema);
+        Values(out.stdout.lines().filter_map(|l| l.strip_prefix(name)?.trim_start().split_once(' ')).map(|(k, v)| (k.into(), v.trim().into())).collect())
     }
 
     fn get<T: glib::variant::FromVariant + glib::variant::StaticVariantType>(&self, key: &str) -> Option<T> {
         Variant::parse(Some(&T::static_variant_type()), self.0.get(key)?).ok()?.get()
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    pub fn value(&self, key: &str, kind: &VariantTy) -> Option<Variant> {
+        Variant::parse(Some(kind), self.0.get(key)?).ok()
     }
 
     pub fn flag(&self, key: &str, default: bool) -> bool {

@@ -16,21 +16,25 @@ pub struct Found {
 /// Words for a page that are not on it, or only at times.
 fn keywords(id: &str) -> &'static str {
     match id {
-        "network" => "internet wireless wlan ethernet wired cable connection password",
+        "network" => "internet wireless wlan ethernet wired cable connection password hidden ip address dns",
         "bluetooth" => "wireless headphones pair devices",
         "displays" => "monitor screen resolution refresh rate scale orientation rotate primary mirror arrangement size",
         "sound" => "audio volume speakers headphones microphone mute output input",
         "mouse" => "pointer cursor speed acceleration scrolling touchpad trackpad tap click left-handed",
         "keyboard" => "layout language input typing keys shortcuts hotkeys repeat compose accents",
-        "appearance" => "theme dark light style accent color animations effects transparency blur",
+        "appearance" => "wallpaper background picture theme dark light style accent color animations effects transparency blur",
+        "power" => "battery sleep suspend screen blank turn off button percentage saving energy",
+        "notifications" => "do not disturb banners alerts apps",
+        "defaults" => "browser web mail music video photos pdf open with files",
+        "accessibility" => "a11y large text contrast zoom pointer cursor size scrollbars animations vision",
         "desktop" => "icons trash drives home",
-        "accounts" => "users people password administrator login google youtube online",
+        "accounts" => "users people password administrator login google youtube online sudo run0 root polkit",
         "devices" => "hardware drivers firmware usb webcam camera printer graphics",
         "disks" => "storage drive partition format usb stick space eject",
-        "datetime" => "clock time zone timezone ntp",
+        "datetime" => "clock 24-hour am pm seconds weekday time zone timezone ntp",
         "updates" => "upgrade version software",
         "privacy" => "problem reports telemetry",
-        "about" => "system information device name hostname version kernel processor memory",
+        "about" => "system information device name hostname version kernel processor memory graphics card",
         _ => "",
     }
 }

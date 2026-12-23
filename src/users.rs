@@ -7,6 +7,7 @@
 //! splash-users admin NAME on|off
 //! splash-users remove NAME [--delete-files]
 //! splash-users autologin NAME|--off
+//! splash-users ask on|off                       for an administrator's password?
 //! splash-users apply                            at boot (splash-users.service)
 //! ```
 //!
@@ -17,6 +18,11 @@
 //!
 //! Automatic login is greetd's `[initial_session]`: only the first session
 //! after the start; logging out shows the login screen.
+//!
+//! `ask off`: administrators change the system without their password. Most
+//! of SplashOS asks through polkit (Settings, pkexec, run0, udisks), so that
+//! is a rule for polkit; sudo is not in the image, but gets its own when
+//! somebody added it. Logging in and unlocking still take the password.
 
 use crate::sys::Sys;
 use serde_json::{json, Value};
@@ -24,7 +30,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: splash-users add NAME FULL-NAME [--admin] | password NAME | admin NAME on|off | remove NAME [--delete-files] | autologin NAME|--off | apply";
+pub const USAGE: &str = "usage: splash-users add NAME FULL-NAME [--admin] | password NAME | admin NAME on|off | remove NAME [--delete-files] | autologin NAME|--off | ask on|off | apply";
 pub const MIN_PASSWORD: usize = 8;
 const ADMINS: &str = "wheel";
 /// what a desktop user of the image is in (not `input`: it lets a user read
@@ -32,6 +38,23 @@ const ADMINS: &str = "wheel";
 const GROUPS: [&str; 3] = ["video", "audio", "render"];
 /// what the login screen starts too
 const SESSION: &str = "/usr/bin/splash-session";
+
+/// There: administrators are not asked for a password. Everybody can read
+/// that it is there; Settings shows it.
+pub const NOT_ASKED: &str = "/var/lib/splashos/no-admin-password";
+/// Before the rules of the image: polkit takes the first answer.
+const POLKIT: &str = "etc/polkit-1/rules.d/10-splashos-no-admin-password.rules";
+const POLKIT_RULE: &str = r#"// Written by Settings > Accounts: do not ask administrators for a password.
+polkit.addRule(function(action, subject) {
+    if (subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});
+"#;
+/// (sudo skips names with a dot)
+const SUDO: &str = "etc/sudoers.d/splashos-no-admin-password";
+const SUDO_RULE: &str = "# Written by Settings > Accounts: do not ask administrators for a password.\n%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n";
 
 type R<T> = Result<T, String>;
 
@@ -331,8 +354,46 @@ impl<'a> Users<'a> {
         self.save()
     }
 
-    /// The saved accounts into /etc. One that fails does not stop the others.
+    /// Do administrators have to type their password?
+    pub fn ask(&self, on: bool) -> R<()> {
+        let flag = self.root.join(NOT_ASKED.trim_start_matches('/'));
+        let gone = |p: &Path| match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Could not change who is asked for a password: {e}")),
+            _ => Ok(()),
+        };
+        if on {
+            // all of it, also when one fails; and what Settings shows last
+            let rules = [POLKIT, SUDO].map(|f| gone(&self.root.join(f)));
+            rules.into_iter().collect::<R<Vec<()>>>()?;
+            return gone(&flag);
+        }
+        self.do_not_ask()?;
+        io(replace(&flag, "", 0o644), "Could not save who is asked for a password")
+    }
+
+    /// The rules, for as long as this /etc lasts.
+    fn do_not_ask(&self) -> R<()> {
+        let what = "Could not change who is asked for a password";
+        io(replace(&self.root.join(POLKIT), POLKIT_RULE, 0o644), what)?;
+        let sudo = self.root.join(SUDO);
+        if sudo.parent().is_some_and(Path::is_dir) {
+            io(replace(&sudo, SUDO_RULE, 0o440), what)?;
+        }
+        Ok(())
+    }
+
+    /// What Settings changed into /etc, at boot.
     pub fn apply(&self) -> R<()> {
+        let asked = if self.root.join(NOT_ASKED.trim_start_matches('/')).exists() { self.do_not_ask() } else { Ok(()) };
+        // (damaged accounts do not change who is asked, nor the other way around)
+        match (self.apply_accounts(), asked) {
+            (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+            (a, b) => a.and(b),
+        }
+    }
+
+    /// The saved accounts into /etc. One that fails does not stop the others.
+    fn apply_accounts(&self) -> R<()> {
         let Some(saved) = self.saved()? else { return Ok(()) };
         let users = saved["users"].as_array().filter(|u| !u.is_empty()).ok_or("There are no saved accounts")?;
         let mut failed = vec![];
@@ -403,6 +464,7 @@ pub fn run(users: &Users, args: &[String], input: &mut dyn std::io::BufRead, err
         ["remove", name, "--delete-files"] => users.remove(name, true),
         ["autologin", "--off"] => users.autologin(None),
         ["autologin", name] => users.autologin(Some(name)),
+        ["ask", on @ ("on" | "off")] => users.ask(on == "on"),
         ["apply"] => users.apply(),
         _ => {
             let _ = writeln!(err, "{USAGE}");

@@ -4,7 +4,8 @@
 <policyconfig>
   <vendor>SplashOS</vendor>
   <vendor_url>https://splashos.com</vendor_url>
-  <!-- always asks: who can add an administrator can do everything -->
+  <!-- always asks: who can add an administrator can do everything
+       (unless somebody chose in Settings that nothing asks administrators) -->
   <action id="com.splashos.users">
     <description>Change who can log in to this computer</description>
     <message>Authentication is required to change accounts</message>

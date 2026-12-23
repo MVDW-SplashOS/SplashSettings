@@ -2,8 +2,10 @@
 Description=Accounts and automatic login from Settings
 RequiresMountsFor=/var/lib/splashos
 After=local-fs.target
-Before=systemd-user-sessions.service greetd.service display-manager.service accounts-daemon.service
-ConditionPathExists=/var/lib/splashos/users/users.json
+Before=polkit.service systemd-user-sessions.service greetd.service display-manager.service accounts-daemon.service
+# one of the two is enough
+ConditionPathExists=|/var/lib/splashos/users/users.json
+ConditionPathExists=|/var/lib/splashos/no-admin-password
 
 [Service]
 Type=oneshot
