@@ -1,6 +1,7 @@
 //! About: the device name and what this computer is.
 
 use crate::gui::{self, info_row, Config};
+use crate::devices::{Category, Devices};
 use crate::units::human;
 use crate::update::running;
 use adw::prelude::*;
@@ -30,6 +31,7 @@ pub struct About {
     pub os: adw::ActionRow,
     pub kernel: adw::ActionRow,
     pub cpu: adw::ActionRow,
+    pub gpu: adw::ActionRow,
     pub ram: adw::ActionRow,
     pub disk: adw::ActionRow,
 }
@@ -45,8 +47,9 @@ impl About {
         let g = gui::group("", "");
         g.add(&name);
         let system = gui::group("System", "");
+        let gpu = info_row("Graphics", "");
         let (os, kernel, cpu, ram, disk) = (info_row("Operating System", ""), info_row("Kernel", ""), info_row("Processor", ""), info_row("Memory", ""), info_row("Disk Capacity", ""));
-        for r in [&os, &kernel, &cpu, &ram, &disk] {
+        for r in [&os, &kernel, &cpu, &gpu, &ram, &disk] {
             system.add(r);
         }
         cfg.advanced.only(&kernel);
@@ -54,7 +57,7 @@ impl About {
         content.add(&g);
         content.add(&system);
         let page = gui::page("About", &content, None);
-        let a = Rc::new_cyclic(|me| About { cfg: cfg.clone(), me: me.clone(), page, name, os, kernel, cpu, ram, disk });
+        let a = Rc::new_cyclic(|me| About { cfg: cfg.clone(), me: me.clone(), page, name, os, kernel, cpu, gpu, ram, disk });
         let me = a.me.clone();
         a.name.connect_apply(move |e| {
             let Some(a) = me.upgrade() else { return };
@@ -75,6 +78,9 @@ impl About {
         self.os.set_subtitle(&running(sys.as_ref()).name);
         self.kernel.set_subtitle(sys.read("/proc/sys/kernel/osrelease").unwrap_or_default().trim());
         self.cpu.set_subtitle(&processor(&sys.read("/proc/cpuinfo").unwrap_or_default()));
+        let cards: Vec<String> = Devices::new(sys.as_ref(), &self.cfg.root).scan().into_iter().filter(|d| d.category == Category::Display).map(|d| d.name).collect();
+        self.gpu.set_visible(!cards.is_empty());
+        self.gpu.set_subtitle(&gtk::glib::markup_escape_text(&cards.join(", ")));
         self.ram.set_subtitle(&memory(&sys.read("/proc/meminfo").unwrap_or_default()).map(human).unwrap_or_else(|| "Unknown".into()));
         // the disk SplashOS runs from (its data partition is most of it)
         let root = sys.read("/proc/cmdline").unwrap_or_default();

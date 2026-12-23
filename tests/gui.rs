@@ -1746,6 +1746,158 @@ fn search(app: &adw::Application) {
     settle();
 }
 
+/// `gsettings list-recursively` answers these keys, before anything else.
+fn keys(w: &World, schema: &str, keys: &[(&str, &str)]) {
+    let name = schema.split(':').next().unwrap();
+    let all: String = keys.iter().map(|(k, v)| format!("{name} {k} {v}\n")).collect();
+    w.sys.first(&format!("gsettings list-recursively {schema}"), Out::ok(&all));
+}
+
+fn notifications(app: &adw::Application) {
+    use splash_settings::panels::notifications::Notifications;
+    let w = world("notifications");
+    let n = "org.gnome.desktop.notifications";
+    let path = |id: &str| format!("{n}.application:/org/gnome/desktop/notifications/application/{id}/");
+    w.sys.on("gsettings set", Out::ok(""));
+    keys(&w, n, &[("show-banners", "false"), ("application-children", "['test-one', 'gone-app']")]);
+    keys(&w, &path("test-one"), &[("application-id", "'test.One.desktop'"), ("enable", "true"), ("show-banners", "false")]);
+    keys(&w, &path("gone-app"), &[("application-id", "'gone.App.desktop'")]);
+    let win = open(app, &w, "notifications");
+    let p = win.panel("notifications").get::<Notifications>();
+    assert!(p.quiet.is_active());
+    let row = |id: &str| p.rows.borrow().iter().find(|r| r.0 == id).map(|r| r.1.clone());
+    assert_eq!(row("test-one").map(|r| (r.title().to_string(), r.selected())), Some(("One".into(), 1)));
+    assert_eq!(row("test-two").map(|r| r.selected()), Some(0), "says that it sends some");
+    assert!(row("gone-app").is_none() && row("test-three").is_none());
+    assert!(!w.sys.ran("gsettings set"), "showing changes nothing");
+    row("test-two").unwrap().set_selected(2);
+    for c in [format!("{} enable false", path("test-two")), format!("{} application-id 'test.Two.desktop'", path("test-two")), format!("{n} application-children ['test-one', 'gone-app', 'test-two']")] {
+        assert!(w.sys.ran(&format!("gsettings set {c}")), "{c}: {:?}", w.sys.calls.borrow());
+    }
+    p.quiet.set_active(false);
+    assert!(w.sys.ran(&format!("gsettings set {n} show-banners true")));
+    win.window.close();
+    settle();
+}
+
+fn power(app: &adw::Application) {
+    use splash_settings::panels::power::Power;
+    let w = world("power");
+    w.sys.on("gsettings set", Out::ok(""));
+    keys(&w, "org.gnome.desktop.session", &[("idle-delay", "uint32 420")]);
+    keys(&w, "org.gnome.desktop.interface", &[("show-battery-percentage", "false")]);
+    w.sys.on("upower -i", Out::ok("  battery\n    present:   yes\n    state:   charging\n    percentage:   40%\n"));
+    let win = open(app, &w, "power");
+    let p = win.panel("power").get::<Power>();
+    assert_eq!((p.battery.is_visible(), p.level.subtitle().as_deref()), (true, Some("40 %, charging")));
+    assert!(!p.plugged.is_visible() && !p.button.is_visible(), "a shell without these keys");
+    // a value that is not in the list
+    assert_eq!(p.blank.selected_item().and_downcast::<gtk::StringObject>().unwrap().string(), "Custom");
+    p.blank.set_selected(2);
+    assert!(w.sys.ran("gsettings set org.gnome.desktop.session idle-delay uint32 300") || w.sys.ran("gsettings set org.gnome.desktop.session idle-delay 300"), "{:?}", w.sys.calls.borrow());
+    keys(&w, "org.gnome.desktop.session", &[("idle-delay", "uint32 300")]);
+    keys(&w, "com.splashos.power", &[("sleep-plugged-in", "uint32 0"), ("sleep-on-battery", "uint32 900"), ("power-button", "'suspend'")]);
+    (win.panel("power").refresh)();
+    assert_eq!((p.blank.selected(), p.blank.model().unwrap().n_items()), (2, 7));
+    assert_eq!((p.plugged.selected(), p.on_battery.selected(), p.button.selected()), (5, 1, 1));
+    // no battery
+    w.sys.first("upower -i", Out::ok("  unknown\n    percentage: 0%\n"));
+    (win.panel("power").refresh)();
+    assert!(!p.battery.is_visible() && !p.on_battery.is_visible() && p.plugged.title() == "Sleep");
+    p.button.set_selected(0);
+    assert!(w.sys.ran("gsettings set com.splashos.power power-button 'power-off'"));
+    win.window.close();
+    settle();
+}
+
+fn accessibility(app: &adw::Application) {
+    use splash_settings::panels::accessibility::Accessibility;
+    let w = world("accessibility");
+    let i = "org.gnome.desktop.interface";
+    w.sys.on("gsettings set", Out::ok(""));
+    keys(&w, i, &[("text-scaling-factor", "1.25"), ("cursor-size", "24"), ("overlay-scrolling", "true"), ("enable-animations", "true"), ("cursor-blink", "true")]);
+    keys(&w, "org.gnome.desktop.a11y.interface", &[("high-contrast", "false")]);
+    let win = open(app, &w, "accessibility");
+    let p = win.panel("accessibility").get::<Accessibility>();
+    assert_eq!((p.text.selected(), p.cursor.selected(), p.contrast.is_active()), (1, 0, false));
+    assert!(!w.sys.ran("gsettings set"));
+    p.text.set_selected(2);
+    p.cursor.set_selected(2);
+    p.contrast.set_active(true);
+    for c in [format!("{i} text-scaling-factor 1.5"), format!("{i} cursor-size 48"), "org.gnome.desktop.a11y.interface high-contrast true".into()] {
+        assert!(w.sys.ran(&format!("gsettings set {c}")), "{c}");
+    }
+    win.window.close();
+    settle();
+}
+
+fn default_apps(app: &adw::Application) {
+    use splash_settings::panels::defaults::Defaults;
+    let w = world("defaults");
+    let win = open(app, &w, "defaults");
+    let p = win.panel("defaults").get::<Defaults>();
+    let mail = p.rows.iter().find(|r| r.title() == "Mail").unwrap();
+    let name = || mail.selected_item().and_downcast::<gtk::StringObject>().map(|s| s.string().to_string());
+    assert_eq!((name().as_deref(), mail.model().unwrap().n_items()), (Some("One"), 2));
+    mail.set_selected(1);
+    assert_eq!(gio::AppInfo::default_for_type("x-scheme-handler/mailto", false).unwrap().id().as_deref(), Some("test.Two.desktop"));
+    (win.panel("defaults").refresh)();
+    assert_eq!(name().as_deref(), Some("Two"));
+    win.window.close();
+    settle();
+}
+
+fn connections(app: &adw::Application) {
+    let w = world("connections");
+    w.sys.on("nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device", Out::ok("eth0:ethernet:connected:Wired 1\nwlan0:wifi:disconnected:\n"));
+    w.sys.on("nmcli -t -f WIFI general", Out::ok("enabled\n"));
+    w.sys.on("nmcli -t -f GENERAL.HWADDR,IP4,IP6 device show eth0", Out::ok("GENERAL.HWADDR:52\\:54\nIP4.ADDRESS[1]:10.0.2.15/24\n"));
+    w.sys.on("nmcli -t -f ipv4 connection show id Wired 1", Out::ok("ipv4.method:auto\nipv4.dns:\nipv4.addresses:\n"));
+    let win = open(app, &w, "network");
+    let n = win.panel("network").get::<Network>();
+    // the button is the last in the row
+    fn button(w: &gtk::Widget) -> Option<gtk::Button> {
+        if let Some(b) = w.downcast_ref::<gtk::Button>() {
+            return Some(b.clone());
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(b) = button(&x) {
+                return Some(b);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+    button(n.wired_rows.borrow()[0].upcast_ref()).unwrap().emit_clicked();
+    settle();
+    let c = n.details.borrow().clone().unwrap();
+    assert_eq!((c.method.selected(), c.address.is_visible()), (0, false));
+    c.method.set_selected(1);
+    assert!(c.address.is_visible());
+    c.apply.emit_clicked();
+    assert!(c.banner.is_revealed() && !w.slow.ran("nmcli"), "no address yet");
+    c.address.set_text("10.0.2.50/24");
+    c.apply.emit_clicked();
+    spin("the change", || w.slow.ran("nmcli connection modify id Wired 1 ipv4.method manual ipv4.addresses 10.0.2.50/24"));
+
+    n.hidden.emit_by_name::<()>("activated", &[]);
+    settle();
+    let (d, name, password) = n.hidden_dialog.borrow().clone().unwrap();
+    assert!(!d.is_response_enabled("connect"));
+    name.set_text("Attic");
+    password.set_text("secret12");
+    assert!(d.is_response_enabled("connect"));
+    d.emit_by_name::<()>("response", &[&"connect"]);
+    spin("the hidden network", || w.slow.ran("nmcli device wifi connect Attic password secret12 hidden yes"));
+    d.force_close();
+    w.sys.first("nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device", Out::fail(""));
+    (win.panel("network").refresh)();
+    assert!(!n.hidden.is_visible(), "no NetworkManager");
+    win.window.close();
+    settle();
+}
+
 /// The first label below `w`.
 fn first_label(w: &impl IsA<gtk::Widget>) -> String {
     fn find(w: &gtk::Widget) -> Option<String> {
@@ -1799,6 +1951,17 @@ fn main() {
     // only ever the virtual display: with WAYLAND_DISPLAY set GTK would
     // open the test windows on the developer's real desktop
     std::env::remove_var("WAYLAND_DISPLAY");
+    // the default apps are GIO's, which reads its folders once: not the
+    // developer's own
+    let xdg = Tmp::new("xdg");
+    let apps = xdg.path("data/applications");
+    std::fs::create_dir_all(&apps).unwrap();
+    for (id, name, extra) in [("test.One", "One", ""), ("test.Two", "Two", "X-GNOME-UsesNotifications=true\n"), ("test.Three", "Three", "")] {
+        std::fs::write(apps.join(format!("{id}.desktop")), format!("[Desktop Entry]\nType=Application\nName={name}\nExec=true\nMimeType=application/pdf;x-scheme-handler/mailto;\n{extra}")).unwrap();
+    }
+    std::fs::write(apps.join("mimeinfo.cache"), "[MIME Cache]\nx-scheme-handler/mailto=test.One.desktop;test.Two.desktop;\n").unwrap();
+    std::env::set_var("XDG_DATA_HOME", xdg.path("data"));
+    std::env::set_var("XDG_CONFIG_HOME", xdg.path("config"));
     std::env::set_var("GDK_BACKEND", "x11");
     gtk::init().expect("the GUI tests need a display: run them under xvfb-run -a");
     adw::init().unwrap();
@@ -1809,7 +1972,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 23] = [
+        let scenarios: [(&str, Scenario); 28] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -1833,6 +1996,11 @@ fn main() {
             ("mouse", mouse),
             ("keyboard", keyboard),
             ("search", search),
+            ("notifications", notifications),
+            ("power", power),
+            ("accessibility", accessibility),
+            ("default apps", default_apps),
+            ("connections", connections),
         ];
         // `-- devices drivers`: only these
         let only: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();

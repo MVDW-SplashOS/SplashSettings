@@ -1,18 +1,24 @@
 //! The panels, in sidebar order.
 
 pub mod about;
+pub mod accessibility;
 pub mod accounts;
 pub mod users;
 pub mod apps;
 pub mod appearance;
 pub mod bluetooth;
+pub mod connection;
 pub mod datetime;
+pub mod defaults;
 pub mod devices;
 pub mod disks;
 pub mod keyboard;
+pub mod keys;
 pub mod mouse;
 pub mod displays;
 pub mod network;
+pub mod notifications;
+pub mod power;
 pub mod privacy;
 pub mod sound;
 pub mod updates;
@@ -63,6 +69,10 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let devices = devices::Devices::new(cfg);
     let disks = disks::Disks::new(cfg);
     let snd = sound::Sound::new(cfg);
+    let notes = notifications::Notifications::new(cfg);
+    let power = power::Power::new(cfg);
+    let access = accessibility::Accessibility::new(cfg);
+    let defaults = defaults::Defaults::new();
     let mouse = mouse::Mouse::new(cfg);
     let keys = keyboard::Keyboard::new(cfg);
     let look = appearance::Appearance::new(cfg);
@@ -75,10 +85,14 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
         panel("network", "Wi-Fi & Network", "network-wireless-symbolic", net.page.clone(), net, network::Network::refresh),
         panel("bluetooth", "Bluetooth", "bluetooth-active-symbolic", bt.page.clone(), bt, bluetooth::Bluetooth::refresh),
         panel("displays", "Displays", "video-display-symbolic", displays.page.clone(), displays, displays::Displays::refresh),
+        panel("power", "Power", "battery-good-symbolic", power.page.clone(), power, power::Power::refresh),
         panel("sound", "Sound", "audio-volume-high-symbolic", snd.page.clone(), snd, sound::Sound::refresh),
         panel("mouse", "Mouse & Touchpad", "input-mouse-symbolic", mouse.page.clone(), mouse, mouse::Mouse::refresh),
         panel("keyboard", "Keyboard", "input-keyboard-symbolic", keys.page.clone(), keys, keyboard::Keyboard::refresh),
         panel("appearance", "Appearance", "applications-graphics-symbolic", look.page.clone(), look, appearance::Appearance::refresh),
+        panel("notifications", "Notifications", "preferences-system-notifications-symbolic", notes.page.clone(), notes, notifications::Notifications::refresh),
+        panel("defaults", "Default Apps", "starred-symbolic", defaults.page.clone(), defaults, defaults::Defaults::refresh),
+        panel("accessibility", "Accessibility", "preferences-desktop-accessibility-symbolic", access.page.clone(), access, accessibility::Accessibility::refresh),
         panel("accounts", "Accounts", "avatar-default-symbolic", accounts.page.clone(), accounts, accounts::Accounts::refresh),
         panel("devices", "Devices", "preferences-system-devices-symbolic", devices.page.clone(), devices, devices::Devices::refresh),
         panel("disks", "Disks", "drive-harddisk-symbolic", disks.page.clone(), disks, disks::Disks::refresh),

@@ -1,6 +1,7 @@
 //! Wi-Fi & Network: NetworkManager through nmcli (like the shell's quick
 //! settings).
 
+use super::connection;
 use super::{clear, terse};
 use crate::gui::{self, Config};
 use adw::prelude::*;
@@ -72,6 +73,10 @@ pub struct Network {
     pub wired_rows: RefCell<Vec<adw::ActionRow>>,
     /// the open password dialog (tests answer it)
     pub dialog: RefCell<Option<(adw::AlertDialog, gtk::PasswordEntry)>>,
+    pub hidden: adw::ActionRow,
+    /// the open dialogs for a hidden network and for the details
+    pub hidden_dialog: RefCell<Option<(adw::AlertDialog, adw::EntryRow, adw::PasswordEntryRow)>>,
+    pub details: RefCell<Option<Rc<connection::Connection>>>,
     syncing: std::cell::Cell<bool>,
 }
 
@@ -86,7 +91,13 @@ impl Network {
         wifi.set_header_suffix(Some(&rescan));
         wifi.add(&wifi_switch);
         let wired = gui::group("Wired", "");
+        let hidden = adw::ActionRow::builder().title("Connect to Hidden Network…").activatable(true).build();
+        hidden.add_prefix(&gtk::Image::from_icon_name("list-add-symbolic"));
+        let more = gui::group("", "");
+        more.add(&hidden);
+        hidden.bind_property("visible", &more, "visible").sync_create().build();
         content.add(&wifi);
+        content.add(&more);
         content.add(&wired);
         let page = gui::page("Wi-Fi & Network", &content, None);
         let n = Rc::new_cyclic(|me| Network {
@@ -102,6 +113,9 @@ impl Network {
             wired,
             wired_rows: RefCell::new(Vec::new()),
             dialog: RefCell::new(None),
+            hidden,
+            hidden_dialog: RefCell::default(),
+            details: RefCell::default(),
             syncing: Default::default(),
         });
         let me = n.me.clone();
@@ -112,6 +126,12 @@ impl Network {
             }
             n.cfg.sys.run("nmcli", &["radio", "wifi", if s.is_active() { "on" } else { "off" }]);
             n.refresh();
+        });
+        let me = n.me.clone();
+        n.hidden.connect_activated(move |_| {
+            if let Some(n) = me.upgrade() {
+                n.connect_hidden();
+            }
         });
         let me = n.me.clone();
         n.rescan.connect_clicked(move |b| {
@@ -134,6 +154,7 @@ impl Network {
         let devices = sys.run("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"]);
         clear(&self.wired, &self.wired_rows);
         clear(&self.wifi, &self.ap_rows);
+        self.hidden.set_visible(false);
         if !devices.ok {
             self.wifi.set_visible(true);
             self.wifi.set_description(Some("NetworkManager is not running"));
@@ -153,6 +174,9 @@ impl Network {
             };
             let row = adw::ActionRow::builder().title(format!("Ethernet ({})", d[0])).subtitle(sub).build();
             row.add_prefix(&gtk::Image::from_icon_name("network-wired-symbolic"));
+            if state == "connected" {
+                row.add_suffix(&self.details_button(&d[0], d.get(3).map_or("", String::as_str)));
+            }
             self.wired.add(&row);
             self.wired_rows.borrow_mut().push(row);
         }
@@ -168,6 +192,7 @@ impl Network {
         self.wifi_switch.set_active(on);
         self.syncing.set(false);
         self.rescan.set_visible(on);
+        self.hidden.set_visible(on);
         if !on {
             self.aps.borrow_mut().clear();
             return;
@@ -196,6 +221,10 @@ impl Network {
                 row.add_suffix(&gtk::Image::from_icon_name("network-wireless-encrypted-symbolic"));
             }
             if ap.active {
+                let on = devs.iter().find(|d| d.get(1).is_some_and(|t| t == "wifi") && d.get(2).is_some_and(|s| s == "connected"));
+                if let Some(d) = on {
+                    row.add_suffix(&self.details_button(&d[0], d.get(3).map_or("", String::as_str)));
+                }
                 let b = gui::button("Disconnect", "");
                 let (me, ssid) = (self.me.clone(), ap.ssid.clone());
                 b.connect_clicked(move |_| {
@@ -224,6 +253,63 @@ impl Network {
             self.ap_rows.borrow_mut().push(row);
         }
         *self.aps.borrow_mut() = aps;
+    }
+
+    fn details_button(&self, device: &str, name: &str) -> gtk::Button {
+        let b = gtk::Button::builder().icon_name("emblem-system-symbolic").tooltip_text("Details").valign(gtk::Align::Center).css_classes(["flat"]).build();
+        let (me, device, name) = (self.me.clone(), device.to_string(), name.to_string());
+        b.connect_clicked(move |_| {
+            let Some(n) = me.upgrade() else { return };
+            let me = me.clone();
+            let c = connection::show(&n.cfg, &n.page, &device, &name, move |r| {
+                let Some(n) = me.upgrade() else { return };
+                if let Err(e) = r {
+                    let e = e.trim().trim_start_matches("Error: ");
+                    gui::toast(&n.page, if e.is_empty() { "The connection could not be changed" } else { e });
+                }
+                n.refresh();
+            });
+            n.details.replace(Some(c));
+        });
+        b
+    }
+
+    /// A network that does not say its name.
+    fn connect_hidden(&self) {
+        let name = adw::EntryRow::builder().title("Network Name").activates_default(true).build();
+        let password = adw::PasswordEntryRow::builder().title("Password (empty: none)").activates_default(true).build();
+        let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+        list.append(&name);
+        list.append(&password);
+        let d = adw::AlertDialog::new(Some("Connect to Hidden Network"), None);
+        d.add_responses(&[("cancel", "Cancel"), ("connect", "Connect")]);
+        d.set_response_appearance("connect", adw::ResponseAppearance::Suggested);
+        d.set_default_response(Some("connect"));
+        d.set_close_response("cancel");
+        d.set_response_enabled("connect", false);
+        d.set_extra_child(Some(&list));
+        let weak = d.downgrade();
+        name.connect_changed(move |e| {
+            if let Some(d) = weak.upgrade() {
+                d.set_response_enabled("connect", !e.text().is_empty());
+            }
+        });
+        let (me, n2, p) = (self.me.clone(), name.clone(), password.clone());
+        d.connect_response(None, move |_, r| {
+            let Some(n) = me.upgrade() else { return };
+            n.hidden_dialog.replace(None);
+            if r == "connect" {
+                let (name, password) = (n2.text(), p.text());
+                let mut argv = vec!["nmcli", "device", "wifi", "connect", name.as_str()];
+                if !password.is_empty() {
+                    argv.extend(["password", password.as_str()]);
+                }
+                argv.extend(["hidden", "yes"]);
+                n.run(&argv);
+            }
+        });
+        d.present(Some(&self.window));
+        self.hidden_dialog.replace(Some((d, name, password)));
     }
 
     /// Run a (slow) nmcli command, then re-read; failures become a toast.

@@ -8,10 +8,14 @@ desktop, so it doesn't use GNOME Settings.
 | Wi-Fi & Network | NetworkManager (`nmcli`) |
 | Bluetooth | BlueZ (`bluetoothctl`) |
 | Displays | the `splash-displays` Wayfire plugin of SplashShell, over Wayfire's IPC (`$WAYFIRE_SOCKET`) |
+| Power | screen, sleep and the power button (`gsettings`; SplashShell's `com.splashos.power`), `upower` |
 | Sound | PipeWire / PulseAudio (`pactl`) |
 | Mouse & Touchpad | GNOME's keys (`gsettings`, `org.gnome.desktop.peripherals`), which SplashShell hands to Wayfire |
 | Keyboard | layouts, special characters and repeating keys (`gsettings`, as above), the login screen (`localectl`), Wayfire's shortcuts |
 | Appearance | dark style, accent colour, Reduced Animations and Reduced Graphics (`gsettings`; the last is SplashAdwaita's `com.splashos.desktop`) |
+| Notifications | Do Not Disturb and what each app may show (GNOME's keys, followed by SplashShell) |
+| Default Apps | the user's `mimeapps.list`, through GIO |
+| Accessibility | text and pointer size, contrast, animations (`gsettings`) |
 | Desktop | the icons on the desktop, declared by SplashShell (`com.splashos.Shell`, see below) |
 | Devices | `/sys` and udev, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
 | Disks | udisks2 over D-Bus, `df` (below) |
@@ -31,6 +35,9 @@ pointer movement (Displays), the kernel (About) and installing from a file
 
 **Search** (Ctrl+F, or just typing) finds pages, the rows on them, and other
 words for a page (`keywords` in `src/search.rs`: add them with a new page).
+
+Most rows are a key of `gsettings`: `src/panels/keys.rs` ties a switch or a
+choice to one, and hides it when the image does not have the key.
 
 ## Settings of apps
 
