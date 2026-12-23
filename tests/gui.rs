@@ -12,7 +12,6 @@ use splash_settings::gui::{self, Config, Spawn, Window};
 use splash_settings::panels::apps::{AppPanel, Row};
 use serde_json::{json, Value};
 use splash_settings::panels::devices::Devices;
-use splash_settings::panels::drivers::Drivers;
 use splash_settings::panels::displays::{Displays, SIZES};
 use splash_settings::panels::{accounts::Accounts, appearance::Appearance, bluetooth::Bluetooth, datetime::DateTime, network::Network, sound::Sound, updates::Phase, updates::Updates, about::About, privacy::Privacy};
 use splash_settings::sys::{FakeSys, Out, Sys};
@@ -557,14 +556,14 @@ fn devices(app: &adw::Application) {
     let d = win.panel("devices").get::<Devices>();
     let row = |key: &str| {
         let rows = d.rows.borrow();
-        let r = rows.iter().find(|r| r.device.key == key).unwrap_or_else(|| panic!("no {key}"));
+        let r = rows.iter().find(|r| r.driven.device.key == key).unwrap_or_else(|| panic!("no {key}"));
         (r.row.clone(), r.switch.clone())
     };
     const HDMI: &str = "pci:10de:0fb9:0000:01:00.1";
     const KEYBOARD: &str = "input:AT_Keyboard:isa0060_serio0_input0";
     assert_eq!(d.groups.borrow().len(), 6);
     let (hdmi, on) = row(HDMI);
-    assert_eq!((hdmi.title().as_str(), hdmi.subtitle().as_deref()), ("GP107GL <HDMI> & Audio", Some("NVIDIA Corporation")));
+    assert_eq!((hdmi.title().as_str(), hdmi.subtitle().as_deref()), ("GP107GL <HDMI> & Audio", Some("NVIDIA Corporation, snd_hda_intel")));
     assert!(on.is_active() && on.is_sensitive());
     let (graphics, locked) = row("pci:10de:1c82:0000:01:00.0");
     assert!(!locked.is_sensitive() && graphics.subtitle().unwrap().contains("the screen is connected"));
@@ -600,7 +599,7 @@ fn devices(app: &adw::Application) {
 
     // details; plugged in while the page is open
     adw::prelude::ActionRowExt::activate(&hdmi);
-    assert_eq!(d.dialog.borrow().as_ref().unwrap().title(), "GP107GL <HDMI> & Audio");
+    assert_eq!(d.details.borrow().as_ref().unwrap().dialog.title(), "GP107GL <HDMI> & Audio");
     let before = d.rows.borrow().len();
     fixture::usb(&w.cfg.root, "1-5", ("04b8", "0005"), ["EPSON", "Printer", "1"], &[("07", "01", "02")]);
     spin("noticed", || d.rows.borrow().len() == before + 1);
@@ -616,14 +615,15 @@ fn drivers(app: &adw::Application) {
     w.sys.on("modprobe -R pci:card", Out::ok("snd_sof_pci\nsnd_hda_intel\n"));
     w.sys.on("modinfo -- snd_sof_pci", Out::ok("description:    SOF <new>\n"));
     let win = open(app, &w, "drivers");
-    let d = win.panel("drivers").get::<Drivers>();
+    let d = win.panel("devices").get::<Devices>();
     let row = |key: &str| d.rows.borrow().iter().find(|r| r.driven.device.key.starts_with(key)).unwrap_or_else(|| panic!("no {key}")).row.clone();
+    assert!(win.panels.iter().all(|p| p.id != "drivers"), "part of Devices");
     // the Wi-Fi stick has no driver: first, and counted
     assert_eq!(d.summary.title(), "One device needs attention");
     assert!(d.summary.subtitle().unwrap().contains("newer version"));
     assert_eq!(d.groups.borrow()[0].title(), "Needs Attention");
     assert!(row("usb:0bda").subtitle().unwrap().contains("no driver"));
-    assert_eq!(row(CARD).subtitle().as_deref(), Some("snd_hda_intel"));
+    assert_eq!(row(CARD).subtitle().as_deref(), Some("Intel Corporation, snd_hda_intel"));
 
     // another driver, refused, then done
     adw::prelude::ActionRowExt::activate(&row(CARD));
@@ -672,12 +672,18 @@ fn simple(app: &adw::Application) {
     assert!(!win.advanced.is_active());
     let d = win.panel("devices").get::<Devices>();
     let shown = || d.rows.borrow().iter().map(|r| r.row.title().to_string()).collect::<Vec<_>>();
-    assert_eq!(shown(), ["Built-in Sound", "HD Webcam Microphone", "Headset", "Monitor Sound", "HD Webcam", "802.11n NIC"]);
-    assert_eq!(d.groups.borrow().len(), 1);
-    let mic = d.rows.borrow()[1].row.clone();
+    assert_eq!(shown(), ["802.11n NIC", "Built-in Sound", "HD Webcam Microphone", "Headset", "Monitor Sound", "HD Webcam"]);
+    assert_eq!(d.groups.borrow().len(), 2);
+    let mic = d.rows.borrow()[2].row.clone();
     assert_eq!(mic.subtitle().as_deref(), Some("The microphone in the camera"));
-    assert!(d.rows.borrow()[5].row.subtitle().unwrap().contains("no driver"));
-    assert!(!mic.is_activatable(), "no details");
+    assert!(d.rows.borrow()[0].row.subtitle().unwrap().contains("no driver"));
+    adw::prelude::ActionRowExt::activate(&mic);
+    let t = d.details.borrow().clone().expect("open");
+    assert!(t.restart.is_visible() && !t.technical.is_visible() && !t.choice.is_visible());
+    spin("shown", || t.dialog.is_mapped());
+    settle();
+    t.dialog.force_close();
+    spin("closed", || d.details.borrow().is_none());
     assert!(!win.panel("about").get::<About>().kernel.is_visible());
     assert!(!win.panel("updates").get::<Updates>().file_group.is_visible());
 
@@ -1317,7 +1323,10 @@ fn main() {
             ("settings of apps", app_settings),
             ("desktop", desktop),
         ];
-        for (name, s) in scenarios {
+        // `-- devices drivers`: only these
+        let only: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
+        assert!(only.iter().all(|o| scenarios.iter().any(|(n, _)| n == o)), "no such scenario: {only:?}");
+        for (name, s) in scenarios.into_iter().filter(|(n, _)| only.is_empty() || only.iter().any(|o| o == n)) {
             eprintln!("gui: {name}");
             s(app);
         }
@@ -1327,5 +1336,5 @@ fn main() {
     });
     app.run_with_args::<&str>(&[]);
     assert!(!failed.get(), "a scenario did not finish");
-    eprintln!("gui: all scenarios passed");
+    eprintln!("gui: {} passed", if std::env::args().len() > 1 { "the chosen scenarios" } else { "all scenarios" });
 }

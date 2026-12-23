@@ -126,7 +126,7 @@ fn what_is_wrong() {
     let card = k.get(CARD);
     assert_eq!((card.fits, card.module.as_str(), card.problem, card.fixed), (vec![SOF.to_string(), "snd_hda_intel".into()], "snd_hda_intel", None, None));
     let all = k.model().driven();
-    assert!(all.iter().all(|d| !d.device.key.starts_with("input:")));
+    assert!(all.iter().filter(|d| d.device.key.starts_with("input:")).all(|d| d.problem.is_none()));
     let of = |key: &str| all.iter().find(|d| d.device.key.starts_with(key)).unwrap();
     // it fits, but did not start
     assert_eq!(of("usb:0bda:8179").problem, Some(Problem::NotStarted));

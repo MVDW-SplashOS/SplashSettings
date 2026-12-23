@@ -11,8 +11,7 @@ desktop, so it doesn't use GNOME Settings.
 | Sound | PipeWire / PulseAudio (`pactl`) |
 | Appearance | dark style and accent colour (`gsettings`) |
 | Desktop | the icons on the desktop, declared by SplashShell (`com.splashos.Shell`, see below) |
-| Devices | `/sys` and udev, `splash-devices` (below) |
-| Drivers | `/sys`, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
+| Devices | `/sys` and udev, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
 | Accounts | Google, for YouTube in Media; Surf shows Google's sign-in page |
@@ -73,12 +72,13 @@ device is plugged in. Graphics cards, disks in use and the last input device
 cannot be switched off. If somebody locks themselves out: start with
 `splashos.devices=all` on the kernel command line, everything stays on.
 
-## Drivers
+### Drivers
 
-The Drivers page shows which driver each device has and what is wrong: none
-fits, it did not start, or firmware is missing (from the kernel log, and only
-if nothing came of the device: drivers try several versions). Drivers are part
-of the image, so nothing is installed here.
+The Devices page also shows which driver each device has and lists first what
+is wrong: none fits, it did not start, or firmware is missing (from the kernel
+log, and only if nothing came of the device: drivers try several versions). Drivers are part
+of the image, so nothing is installed here. A device's details have the choice
+of driver and the restart described below.
 
 Where the kernel has two drivers for a PCI device, another can be chosen
 (`splash-devices driver KEY MODULE`, through `driver_override`). It is tried at
@@ -130,5 +130,6 @@ cargo test --offline --lib
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a cargo test --offline --test gui
 ```
 
-The GUI tests drive every panel against scripted system tools. Unset
+The GUI tests drive every panel against scripted system tools; `-- devices
+drivers` at the end runs only those scenarios. Unset
 `WAYLAND_DISPLAY`, or GTK opens the test windows on your real desktop.

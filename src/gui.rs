@@ -104,6 +104,8 @@ pub struct Window {
 impl Window {
     /// Show panel `id` (as a click on its sidebar row does).
     pub fn show(&self, id: &str) -> bool {
+        // was a page of its own
+        let id = if id == "drivers" { "devices" } else { id };
         let Some(i) = self.panels.iter().position(|p| p.id == id) else { return false };
         let row = self.sidebar.row_at_index(i as i32).expect("one row per panel");
         self.sidebar.select_row(Some(&row));

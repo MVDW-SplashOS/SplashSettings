@@ -1,5 +1,5 @@
 //! The drivers of the devices: which one is at work, what is wrong, and
-//! using another (the Drivers page, and `splash-devices driver`/`restart`).
+//! using another (the Devices page, and `splash-devices driver`/`restart`).
 //!
 //! All drivers are part of the SplashOS image; for some devices the kernel
 //! has two. The choice is remembered in [`CHOICES`], a line per device:
@@ -116,12 +116,12 @@ impl Devices<'_> {
         d.nodes.iter().find_map(of).unwrap_or_else(|| plain(&d.driver))
     }
 
-    /// Devices with a driver, or that should have one.
+    /// All devices, with their drivers.
     pub fn driven(&self) -> Vec<Driven> {
         let log = self.sys.run("journalctl", &["-k", "-b", "-o", "cat", "--no-pager", "-g", "Direct firmware load"]);
         let log = if log.ok && !log.stdout.is_empty() { log } else { self.sys.run("dmesg", &["--notime"]) };
         let (missing, choices) = (missing_firmware(&log.stdout), self.choices());
-        self.scan().into_iter().filter(|d| !d.key.starts_with("input:")).map(|d| self.look(d, &missing, &choices)).collect()
+        self.scan().into_iter().map(|d| self.look(d, &missing, &choices)).collect()
     }
 
     fn look(&self, device: Device, missing: &[(String, String)], choices: &[(String, String)]) -> Driven {
@@ -143,7 +143,8 @@ impl Devices<'_> {
         };
         let works = !device.driver.is_empty() && sign.is_none_or(|s| device.nodes.iter().any(|n| std::fs::canonicalize(n).is_ok_and(|n| !below(&n, s, 5).is_empty())));
         let problem = match () {
-            _ if !device.enabled => None,
+            // the input itself has no driver, what it is connected to has
+            _ if !device.enabled || device.key.starts_with("input:") => None,
             _ if !works && !files.is_empty() => Some(Problem::Firmware(files)),
             _ if device.driver.is_empty() && fits.is_empty() => Some(Problem::NoDriver),
             _ if device.driver.is_empty() => Some(Problem::NotStarted),
