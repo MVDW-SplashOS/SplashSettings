@@ -174,6 +174,11 @@ impl<'a> Helper<'a> {
     }
 
     pub fn stage(&mut self, image: &str, sha256: Option<&str>, move_it: bool) -> R<String> {
+        // SplashBuilder's build root, booted: an update would take the compilers
+        // away that are only left out of images, and the next build needs them
+        if self.sys.exists("/.build_state") {
+            return Err("SplashOS is built on this partition. Update it with SplashBuilder: run.sh update".into());
+        }
         let src = Path::new(image);
         if !src.is_file() {
             return Err(format!("{image}: no such file"));

@@ -178,6 +178,7 @@ fn stage_refusals() {
     type Break = fn(&FakeSys, &Tmp);
     let cases: Vec<(&str, Break, &str)> = vec![
         ("notroot", |f, _| f.uid.set(1000), "splash-update must run as root"),
+        ("buildroot", |f, _| { f.file("/.build_state", "BUILD_STEP=9"); }, "SplashOS is built on this partition"),
         ("nofile", |_, t| std::fs::remove_file(t.p("home/Downloads/new.sqfs")).unwrap(), "no such file"),
         ("notsplash", |f, _| { f.first("unsquashfs -cat", Out::fail("not found")); }, "This is not a SplashOS system image"),
         ("nokernel", |f, _| { f.first("unsquashfs -l", Out::ok("squashfs-root/boot/vmlinuz-1\n")); }, "The system image has no kernel"),
