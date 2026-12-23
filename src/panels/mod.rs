@@ -9,6 +9,8 @@ pub mod bluetooth;
 pub mod datetime;
 pub mod devices;
 pub mod disks;
+pub mod keyboard;
+pub mod mouse;
 pub mod displays;
 pub mod network;
 pub mod privacy;
@@ -61,6 +63,8 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let devices = devices::Devices::new(cfg);
     let disks = disks::Disks::new(cfg);
     let snd = sound::Sound::new(cfg);
+    let mouse = mouse::Mouse::new(cfg);
+    let keys = keyboard::Keyboard::new(cfg);
     let look = appearance::Appearance::new(cfg);
     let accounts = accounts::Accounts::new(cfg);
     let time = datetime::DateTime::new(cfg);
@@ -72,6 +76,8 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
         panel("bluetooth", "Bluetooth", "bluetooth-active-symbolic", bt.page.clone(), bt, bluetooth::Bluetooth::refresh),
         panel("displays", "Displays", "video-display-symbolic", displays.page.clone(), displays, displays::Displays::refresh),
         panel("sound", "Sound", "audio-volume-high-symbolic", snd.page.clone(), snd, sound::Sound::refresh),
+        panel("mouse", "Mouse & Touchpad", "input-mouse-symbolic", mouse.page.clone(), mouse, mouse::Mouse::refresh),
+        panel("keyboard", "Keyboard", "input-keyboard-symbolic", keys.page.clone(), keys, keyboard::Keyboard::refresh),
         panel("appearance", "Appearance", "applications-graphics-symbolic", look.page.clone(), look, appearance::Appearance::refresh),
         panel("accounts", "Accounts", "avatar-default-symbolic", accounts.page.clone(), accounts, accounts::Accounts::refresh),
         panel("devices", "Devices", "preferences-system-devices-symbolic", devices.page.clone(), devices, devices::Devices::refresh),

@@ -17,6 +17,8 @@ polkit.addRule(function(action, subject) {
     // About: the device name
     case "org.freedesktop.hostname1.set-hostname":
     case "org.freedesktop.hostname1.set-static-hostname":
+    // Keyboard: the layouts of the login screen
+    case "org.freedesktop.locale1.set-keyboard":
         return polkit.Result.YES;
     }
     return polkit.Result.NOT_HANDLED;

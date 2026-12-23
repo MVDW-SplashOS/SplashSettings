@@ -1,0 +1,15 @@
+[Unit]
+Description=Watch the device name, time zone and login keyboard
+Requires=splash-keep.service
+After=splash-keep.service
+
+[Path]
+# hostname, localtime, vconsole.conf. The folder: systemd does not see that
+# the link localtime is replaced
+PathChanged=/etc
+PathChanged=/etc/X11/xorg.conf.d/00-keyboard.conf
+# automatic time: systemd-timesyncd switched on or off
+PathChanged=/etc/systemd/system/sysinit.target.wants
+
+[Install]
+WantedBy=multi-user.target

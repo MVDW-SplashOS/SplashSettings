@@ -1,0 +1,16 @@
+[Unit]
+Description=Device name, time zone and login keyboard from Settings
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/splashos
+Before=sysinit.target systemd-timesyncd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/splash-keep apply
+# what splash-keep-save.path did not get to
+ExecStop=/usr/bin/splash-keep save
+
+[Install]
+WantedBy=sysinit.target

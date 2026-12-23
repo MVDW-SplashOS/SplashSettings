@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep the device name, time zone and login keyboard
+Requires=splash-keep.service
+After=splash-keep.service
+
+[Service]
+Type=oneshot
+# localectl writes several files
+ExecStartPre=/usr/bin/sleep 1
+ExecStart=/usr/bin/splash-keep save

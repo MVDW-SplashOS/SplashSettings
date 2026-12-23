@@ -7,6 +7,7 @@
 //! thread. Tests replace both.
 
 use crate::panels::{self, Panel};
+use crate::search;
 use crate::sys::{Out, RealSys, Sys};
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -121,6 +122,12 @@ pub struct Window {
     pub split: adw::NavigationSplitView,
     pub sidebar: gtk::ListBox,
     pub advanced: gtk::Switch,
+    pub search: gtk::SearchEntry,
+    pub search_bar: gtk::SearchBar,
+    pub results: gtk::ListBox,
+    /// the sidebar: "panels", or "results" or "none" of a search
+    pub side: gtk::Stack,
+    found: RefCell<Vec<search::Found>>,
     pub panels: Vec<Panel>,
 }
 
@@ -133,6 +140,36 @@ impl Window {
         let row = self.sidebar.row_at_index(i as i32).expect("one row per panel");
         self.sidebar.select_row(Some(&row));
         true
+    }
+
+    /// The sidebar for what is typed in the search.
+    fn look(&self) {
+        let query = self.search.text();
+        let found = if self.search_bar.is_search_mode() { search::find(&self.panels, &query) } else { Vec::new() };
+        self.results.remove_all();
+        for f in &found {
+            self.results.append(&search::line(&self.panels[f.panel], f));
+        }
+        self.side.set_visible_child_name(match (query.trim().is_empty() || !self.search_bar.is_search_mode(), found.is_empty()) {
+            (true, _) => "panels",
+            (_, true) => "none",
+            _ => "results",
+        });
+        *self.found.borrow_mut() = found;
+    }
+
+    /// Goes to result `i`.
+    fn go(&self, i: usize) {
+        let (id, row) = match self.found.borrow().get(i) {
+            Some(f) => (self.panels[f.panel].id.clone(), f.row.clone()),
+            None => return,
+        };
+        self.show(&id);
+        // also when it was the one selected already, in a narrow window
+        self.split.set_show_content(true);
+        if let Some(r) = row {
+            search::point_at(&r);
+        }
     }
 
     pub fn panel(&self, id: &str) -> &Panel {
@@ -270,9 +307,43 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
     let side_view = adw::ToolbarView::new();
     let side_header = adw::HeaderBar::new();
     side_header.set_title_widget(Some(&adw::WindowTitle::new("Settings", "")));
+    let find = gtk::ToggleButton::builder().icon_name("edit-find-symbolic").tooltip_text("Search").build();
+    side_header.pack_start(&find);
     side_view.add_top_bar(&side_header);
+    let entry = gtk::SearchEntry::builder().placeholder_text("Search settings").hexpand(true).build();
+    let search_bar = gtk::SearchBar::builder().child(&entry).build();
+    search_bar.connect_entry(&entry);
+    // typing anywhere in the window searches, as in GNOME's Settings
+    search_bar.set_key_capture_widget(Some(&window));
+    find.bind_property("active", &search_bar, "search-mode-enabled").bidirectional().sync_create().build();
+    side_view.add_top_bar(&search_bar);
+    let keys = gtk::ShortcutController::new();
+    keys.set_scope(gtk::ShortcutScope::Global);
+    let (bar, e) = (search_bar.downgrade(), entry.downgrade());
+    keys.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Control>f"),
+        Some(gtk::CallbackAction::new(move |_, _| {
+            if let (Some(bar), Some(e)) = (bar.upgrade(), e.upgrade()) {
+                bar.set_search_mode(true);
+                e.grab_focus();
+            }
+            glib::Propagation::Stop
+        })),
+    ));
+    window.add_controller(keys);
+    let results = gtk::ListBox::new();
+    search::down_to(&entry, &results);
+    results.add_css_class("navigation-sidebar");
+    results.set_selection_mode(gtk::SelectionMode::None);
+    results.update_property(&[gtk::accessible::Property::Label("Search Results")]);
     let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&sidebar).build();
-    side_view.set_content(Some(&scroller));
+    let side = gtk::Stack::new();
+    side.add_named(&scroller, Some("panels"));
+    side.add_named(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&results).build(), Some("results"));
+    let nothing = adw::StatusPage::builder().icon_name("edit-find-symbolic").title("No Results Found").description("Try a different search").build();
+    nothing.add_css_class("compact");
+    side.add_named(&nothing, Some("none"));
+    side_view.set_content(Some(&side));
     let advanced = gtk::Switch::builder().active(cfg.advanced.on()).valign(gtk::Align::Center).build();
     let label = gtk::Label::builder().label("_Advanced Settings").use_underline(true).mnemonic_widget(&advanced).hexpand(true).xalign(0.0).build();
     let bar = gtk::Box::builder().spacing(12).margin_top(12).margin_bottom(12).margin_start(18).margin_end(18).build();
@@ -294,7 +365,7 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
     bp.add_setter(&split, "collapsed", Some(&true.to_value()));
     window.add_breakpoint(bp);
 
-    let w = Rc::new(Window { window, split, sidebar, advanced, panels });
+    let w = Rc::new(Window { window, split, sidebar, advanced, search: entry, search_bar, results, side, found: RefCell::default(), panels });
     let weak = Rc::downgrade(&w);
     w.sidebar.connect_row_selected(move |_, row| {
         let (Some(w), Some(row)) = (weak.upgrade(), row) else { return };
@@ -306,6 +377,32 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
         }
         w.split.set_show_content(true);
         (p.refresh)();
+    });
+    let weak = Rc::downgrade(&w);
+    w.search.connect_search_changed(move |_| {
+        if let Some(w) = weak.upgrade() {
+            w.look();
+        }
+    });
+    let weak = Rc::downgrade(&w);
+    w.search_bar.connect_search_mode_enabled_notify(move |_| {
+        if let Some(w) = weak.upgrade() {
+            w.look();
+        }
+    });
+    let weak = Rc::downgrade(&w);
+    w.search.connect_activate(move |_| {
+        if let Some(w) = weak.upgrade() {
+            // Enter can be faster than the search
+            w.look();
+            w.go(0);
+        }
+    });
+    let weak = Rc::downgrade(&w);
+    w.results.connect_row_activated(move |_, r| {
+        if let Some(w) = weak.upgrade() {
+            w.go(r.index() as usize);
+        }
     });
     w.show(panels::DEFAULT);
     // the panels' callbacks only hold weak references: the window keeps

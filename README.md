@@ -9,6 +9,8 @@ desktop, so it doesn't use GNOME Settings.
 | Bluetooth | BlueZ (`bluetoothctl`) |
 | Displays | the `splash-displays` Wayfire plugin of SplashShell, over Wayfire's IPC (`$WAYFIRE_SOCKET`) |
 | Sound | PipeWire / PulseAudio (`pactl`) |
+| Mouse & Touchpad | GNOME's keys (`gsettings`, `org.gnome.desktop.peripherals`), which SplashShell hands to Wayfire |
+| Keyboard | layouts, special characters and repeating keys (`gsettings`, as above), the login screen (`localectl`), Wayfire's shortcuts |
 | Appearance | dark style, accent colour, Reduced Animations and Reduced Graphics (`gsettings`; the last is SplashAdwaita's `com.splashos.desktop`) |
 | Desktop | the icons on the desktop, declared by SplashShell (`com.splashos.Shell`, see below) |
 | Devices | `/sys` and udev, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
@@ -26,6 +28,9 @@ The **Advanced Settings** switch below the sidebar changes the view
 short list in plain words, and the refresh rate, variable refresh rate and
 pointer movement (Displays), the kernel (About) and installing from a file
 (System Update) are not shown. Hidden options keep their values.
+
+**Search** (Ctrl+F, or just typing) finds pages, the rows on them, and other
+words for a page (`keywords` in `src/search.rs`: add them with a new page).
 
 ## Settings of apps
 
@@ -58,6 +63,15 @@ Automatic login is greetd's `[initial_session]`: only for the first session
 after the start, logging out shows the login screen. The last administrator
 and accounts that are logged in cannot be removed. Files that were kept go
 back to the account when the same login name is added again.
+
+## System settings after a restart
+
+The device name, the time zone, automatic time and the keyboard of the login
+screen are in `/etc`, which is the image's again at every start. `splash-keep`
+(`src/keep.rs`) saves what differs from the image in `/var/lib/splashos/keep`,
+whichever program changed it (`splash-keep-save.path`, and once more when the
+system stops), and puts it back early in the boot (`splash-keep.service`).
+What is the same as the image's is not kept, so a newer image can change it.
 
 ## Online accounts
 

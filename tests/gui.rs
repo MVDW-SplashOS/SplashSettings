@@ -100,7 +100,7 @@ impl Desktop {
     fn call(&self, method: &str, data: Value) -> Option<Value> {
         let mut state = self.state.borrow_mut();
         let now = state.as_mut()?;
-        let method = method.strip_prefix("splash-displays/").unwrap();
+        let Some(method) = method.strip_prefix("splash-displays/") else { return None };
         if method == "get" {
             return Some(now.clone());
         }
@@ -1592,6 +1592,145 @@ fn app_settings(app: &adw::Application) {
     settle();
 }
 
+fn mouse(app: &adw::Application) {
+    use splash_settings::panels::mouse::Mouse;
+    let w = world("mouse");
+    let (m, t) = ("org.gnome.desktop.peripherals.mouse", "org.gnome.desktop.peripherals.touchpad");
+    w.sys.on(&format!("gsettings list-recursively {m}"), Out::ok(&format!("{m} accel-profile 'flat'\n{m} left-handed true\n{m} natural-scroll false\n{m} speed 0.5\n")));
+    w.sys.on(&format!("gsettings list-recursively {t}"), Out::ok(&format!("{t} click-method 'areas'\n{t} edge-scrolling-enabled false\n{t} two-finger-scrolling-enabled true\n{t} tap-to-click true\n{t} speed 0.0\n")));
+    w.sys.on("gsettings set", Out::ok(""));
+    let win = open(app, &w, "mouse");
+    let p = win.panel("mouse").get::<Mouse>();
+    assert_eq!((p.primary.selected(), p.speed.value(), p.acceleration.is_active(), p.natural.is_active()), (1, 0.5, false, false));
+    assert!(!p.touchpad.is_visible(), "there is none");
+    let udev = w.tmp.path("root/run/udev/data");
+    std::fs::create_dir_all(&udev).unwrap();
+    std::fs::write(udev.join("c13:70"), "E:ID_INPUT=1\nE:ID_INPUT_TOUCHPAD=1\n").unwrap();
+    (win.panel("mouse").refresh)();
+    assert!(p.touchpad.is_visible() && p.pad_tap.is_active());
+    assert_eq!((p.pad_click.selected(), p.pad_edge.selected()), (2, 0));
+    assert!(!w.sys.ran("gsettings set"), "showing changes nothing");
+
+    p.natural.set_active(true);
+    p.acceleration.set_active(true);
+    p.primary.set_selected(0);
+    p.pad_edge.set_selected(1);
+    for c in [format!("{m} natural-scroll true"), format!("{m} accel-profile 'default'"), format!("{m} left-handed false"), format!("{t} edge-scrolling-enabled true"), format!("{t} two-finger-scrolling-enabled false")] {
+        assert!(w.sys.ran(&format!("gsettings set {c}")), "{c}: {:?}", w.sys.calls.borrow());
+    }
+    // a slider: only where it stops
+    p.speed.set_value(0.75);
+    p.speed.set_value(-0.5);
+    spin("the speed", || w.sys.ran(&format!("gsettings set {m} speed -0.5")));
+    assert!(!w.sys.ran(&format!("gsettings set {m} speed 0.75")));
+    win.window.close();
+    settle();
+}
+
+fn keyboard(app: &adw::Application) {
+    use splash_settings::panels::keyboard::Keyboard;
+    let w = world("keyboard");
+    let (s, k) = ("org.gnome.desktop.input-sources", "org.gnome.desktop.peripherals.keyboard");
+    let now = |sources: &str| w.sys.first(&format!("gsettings list-recursively {s}"), Out::ok(&format!("{s} sources {sources}\n{s} xkb-options ['compose:menu', 'caps:none']\n"))).ran("");
+    now("@a(ss) []");
+    w.sys.on(&format!("gsettings list-recursively {k}"), Out::ok(&format!("{k} delay uint32 300\n{k} repeat true\n{k} repeat-interval uint32 50\n")));
+    w.sys.on("gsettings set", Out::ok(""));
+    w.sys.file("/usr/share/X11/xkb/rules/evdev.lst", "! layout\n  us   English (US)\n  be   Belgian\n  fr   French\n  de   German\n! variant\n  dvorak  us: English (Dvorak)\n");
+    let win = open(app, &w, "keyboard");
+    let p = win.panel("keyboard").get::<Keyboard>();
+    assert_eq!(titles(&p.rows.borrow()), ["English (US)"]);
+    assert_eq!((p.login.subtitle().as_deref(), p.same.is_visible()), (Some("English (US)"), false));
+    assert_eq!((p.compose.selected(), p.alternate.selected(), p.speed.value(), p.delay.value()), (4, 0, 20.0, 300.0));
+    assert!(!w.sys.ran("gsettings set"), "showing changes nothing");
+
+    // add: search, then a click
+    p.add.emit_by_name::<()>("activated", &[]);
+    settle();
+    let (_, search, list) = p.picker.borrow().clone().unwrap();
+    let shown = |list: &gtk::ListBox| (0..).map_while(|i| list.row_at_index(i)).filter(|r| r.is_child_visible()).map(|r| r.downcast::<adw::ActionRow>().unwrap()).collect::<Vec<_>>();
+    assert_eq!(titles(&shown(&list)), ["Belgian", "English (Dvorak)", "French", "German"], "not the one in use");
+    search.set_text("dvo ENG");
+    spin("the search", || shown(&list).len() == 1);
+    now("[('xkb', 'us'), ('xkb', 'us+dvorak')]");
+    list.emit_by_name::<()>("row-activated", &[&shown(&list)[0]]);
+    settle();
+    assert!(w.sys.ran(&format!("gsettings set {s} sources [('xkb', 'us'), ('xkb', 'us+dvorak')]")), "{:?}", w.sys.calls.borrow());
+    spin("the rows", || p.rows.borrow().len() == 2);
+    assert!(p.group.description().unwrap().contains("Super+Space"));
+
+    // the login screen
+    assert!(p.same.is_visible());
+    w.slow.on("localectl", Out::fail(""));
+    p.same.emit_clicked();
+    spin("localectl", || w.slow.ran("localectl --no-ask-password set-x11-keymap us,us  ,dvorak grp:win_space_toggle"));
+    settle();
+    assert!(p.same.is_visible() && p.same.is_sensitive(), "it did not work");
+
+    // order, and away
+    now("[('xkb', 'us+dvorak'), ('xkb', 'us')]");
+    gtk::prelude::WidgetExt::activate_action(&p.rows.borrow()[1], "layout.up", None).unwrap();
+    spin("the order", || titles(&p.rows.borrow()) == ["English (Dvorak)", "English (US)"]);
+    now("[('xkb', 'us')]");
+    p.remove(0);
+    assert!(w.sys.calls.borrow().iter().any(|c| c == &format!("gsettings set {s} sources [('xkb', 'us')]")));
+    spin("one left", || p.rows.borrow().len() == 1);
+    p.remove(0);
+    assert_eq!(p.sources.borrow().len(), 1, "one has to stay");
+    now("[('xkb', 'us'), ('xkb', 'be'), ('xkb', 'fr'), ('xkb', 'de')]");
+    (win.panel("keyboard").refresh)();
+    assert!(!p.add.is_sensitive());
+
+    p.compose.set_selected(1);
+    assert!(w.sys.ran(&format!("gsettings set {s} xkb-options ['caps:none', 'compose:ralt']")));
+    p.repeat.set_active(false);
+    assert!(w.sys.ran(&format!("gsettings set {k} repeat false")) && !p.speed.is_sensitive());
+    p.shortcuts.emit_by_name::<()>("activated", &[]);
+    settle();
+    win.window.close();
+    settle();
+}
+
+fn search(app: &adw::Application) {
+    let w = world("search");
+    let win = open(app, &w, "network");
+    let side = || win.side.visible_child_name().unwrap().to_string();
+    assert_eq!(side(), "panels");
+    win.search_bar.set_search_mode(true);
+    win.search.set_text("time zone");
+    spin("the results", || side() == "results");
+    win.search.emit_by_name::<()>("activate", &[]);
+    spin("the page", || win.split.content() == Some(win.panel("datetime").page.clone()));
+    win.search.set_text("time");
+    spin("the page first", || win.results.row_at_index(0).is_some_and(|r| first_label(&r) == "Date & Time"));
+    // another word for a page
+    win.search.set_text("monitor");
+    spin("other results", || win.results.row_at_index(0).is_some_and(|r| first_label(&r) == "Displays"));
+    win.search.set_text("qwxyz");
+    spin("no results", || side() == "none");
+    win.search_bar.set_search_mode(false);
+    spin("the pages again", || side() == "panels");
+    win.window.close();
+    settle();
+}
+
+/// The first label below `w`.
+fn first_label(w: &impl IsA<gtk::Widget>) -> String {
+    fn find(w: &gtk::Widget) -> Option<String> {
+        if let Some(l) = w.downcast_ref::<gtk::Label>() {
+            return Some(l.label().to_string());
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(l) = find(&x) {
+                return Some(l);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+    find(w.upcast_ref()).unwrap_or_default()
+}
+
 /// The icons on the desktop: SplashShell declares them, without being an app.
 fn desktop(app: &adw::Application) {
     let w = world("desktop");
@@ -1637,7 +1776,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 20] = [
+        let scenarios: [(&str, Scenario); 23] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -1658,6 +1797,9 @@ fn main() {
             ("the accounts service", accounts_service),
             ("settings of apps", app_settings),
             ("desktop", desktop),
+            ("mouse", mouse),
+            ("keyboard", keyboard),
+            ("search", search),
         ];
         // `-- devices drivers`: only these
         let only: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
