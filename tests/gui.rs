@@ -701,7 +701,7 @@ fn disks(app: &adw::Application) {
         w.sys.first(BUS, Out::ok(&c.json()));
     };
     now(&computer());
-    w.sys.on("df -B1", Out::ok(DF)).file("/proc/cmdline", CMDLINE).command("mkfs.vfat").command("mkfs.ext4");
+    w.sys.on("df -B1", Out::ok(DF)).file("/proc/cmdline", CMDLINE).command("mkfs.vfat").command("mkfs.ext4").command("resize2fs");
     let win = open(app, &w, "disks");
     let p = win.panel("disks").get::<Disks>();
     let act = |device: &str, id: &str| {
@@ -721,7 +721,7 @@ fn disks(app: &adw::Application) {
     assert_eq!(shown(), [("Fast <SSD>".into(), 5, false, false), ("New Disk".into(), 0, true, false), ("disk.img".into(), 1, true, false), ("Kingston DataTraveler".into(), 1, true, true)]);
     // what the system needs has nothing to choose
     assert!(actions("/dev/nvme0n1p3").is_empty() && actions("/dev/nvme0n1p4").is_empty());
-    assert_eq!(actions("/dev/nvme0n1p5"), ["mount", "rename", "check", "format", "delete"]);
+    assert_eq!(actions("/dev/nvme0n1p5"), ["mount", "rename", "check", "resize", "format", "delete"]);
     assert_eq!(actions("/dev/sda1"), ["open", "unmount", "rename", "check", "format", "delete"]);
     assert!(w.udisks.calls.borrow().is_empty(), "showing changes nothing");
 
@@ -772,6 +772,26 @@ fn disks(app: &adw::Application) {
     answer("ok");
     idle();
     assert_eq!(w.udisks.methods(), ["Filesystem.Unmount", "Filesystem.SetLabel", "Filesystem.Mount"]);
+
+    // another size: only when it is another one
+    let resize = |gb: Option<f64>| {
+        act("/dev/nvme0n1p5", "resize");
+        let f = p.last_resize.borrow().upgrade().expect("a dialog");
+        assert!(!f.dialog.is_response_enabled("ok"), "as it is");
+        f.size.set_value(gb.unwrap_or(f64::MAX));
+        assert!(f.dialog.is_response_enabled("ok"), "{}", f.note.text());
+        let note = f.note.text().to_string();
+        answer("ok");
+        idle();
+        let sizes: Vec<u64> = w.udisks.calls.take().iter().filter(|c| c.method == "Partition.Resize").map(|c| c.params.child_value(0).get().unwrap()).collect();
+        (note, sizes)
+    };
+    let (note, sizes) = resize(Some(100.0));
+    assert!(note.contains("smaller") && note.contains("Mount it first"), "{note}");
+    assert_eq!(sizes, [(100_000_000_000 >> 20) << 20]);
+    let (note, sizes) = resize(None);
+    assert!(note.contains("larger"), "{note}");
+    assert_eq!(sizes, [(361 << 30) - (1 << 20)], "all of the free space");
 
     // part of the free space, and all of it
     let new = |size: Option<f64>| {

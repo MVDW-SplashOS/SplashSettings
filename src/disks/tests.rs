@@ -5,7 +5,7 @@ use serde_json::json;
 
 fn look(c: &Computer) -> Vec<Disk> {
     let f = FakeSys::new();
-    f.on("busctl", Out::ok(&c.json())).on("df", Out { ok: false, stdout: DF.into(), stderr: "one is gone".into() }).file("/proc/cmdline", CMDLINE);
+    f.command("resize2fs").command("btrfs").on("busctl", Out::ok(&c.json())).on("df", Out { ok: false, stdout: DF.into(), stderr: "one is gone".into() }).file("/proc/cmdline", CMDLINE);
     scan(&f).unwrap()
 }
 
@@ -200,4 +200,84 @@ fn failing() {
     assert!(!disk(&c, "nvme0n1").health.unwrap().good);
     c.set("drives/New", "Drive.Ata", &[("SmartUpdated", json!(5)), ("SmartFailing", json!(true)), ("SmartTemperature", json!(300.15))]);
     assert_eq!(disk(&c, "sdb").health, Some(Health { good: false, temperature: Some(27) }));
+}
+
+#[test]
+fn other_sizes() {
+    const G: u64 = 1 << 30;
+    let mut c = computer();
+    let v = vol(&disk(&c, "nvme0n1"), "nvme0n1p5");
+    let (min, max) = v.sizes().unwrap();
+    assert_eq!((min, max), (36 * MIB, 361 * G - MIB), "to the end of the disk, without the copy of the table");
+    assert_eq!(methods(&v.resize(max)), ["Filesystem.Repair", "Partition.Resize", "Filesystem.Resize"]);
+    let steps = v.resize(100 * G).unwrap();
+    assert_eq!(steps.iter().map(|s| s.method).collect::<Vec<_>>(), ["Filesystem.Repair", "Filesystem.Resize", "Partition.Resize", "Filesystem.Resize"]);
+    let sizes: Vec<u64> = steps[1..].iter().map(|s| s.params.child_value(0).get().unwrap()).collect();
+    assert_eq!(sizes, [100 * G - MARGIN, 100 * G, 0], "the file system is never larger than its partition");
+    assert!(steps[0].must);
+    for wrong in [0, min - 1, max + 1, v.size] {
+        assert!(v.resize(wrong).is_err());
+    }
+
+    // mounted: not smaller than its files; grows as it is
+    c.mounts("nvme0n1p5", &["/run/media/me/My Stick"]);
+    let v = vol(&disk(&c, "nvme0n1"), "nvme0n1p5");
+    assert!((G..3 * G).contains(&v.sizes().unwrap().0), "{:?}", v.sizes());
+    assert_eq!(methods(&v.resize(max)), ["Partition.Resize", "Filesystem.Resize"]);
+    let steps = v.resize(100 * G).unwrap();
+    assert_eq!((steps[0].method, steps.last().unwrap().method, steps.last().unwrap().always), ("Filesystem.Unmount", "Filesystem.Mount", true));
+
+    // the files and apps: only larger, and only with room behind it
+    let data = |c: &Computer| vol(&disk(c, "nvme0n1"), "nvme0n1p4");
+    assert!(data(&c).resize(150 * G).is_err() && data(&c).size_problem().unwrap().contains("no free space"));
+    c.0.remove("/org/freedesktop/UDisks2/block_devices/nvme0n1p5");
+    let d = data(&c);
+    assert_eq!((d.sizes(), d.size_problem()), (Some((100 * G, 461 * G - MIB)), None));
+    assert_eq!(methods(&d.resize(150 * G)), ["Partition.Resize", "Filesystem.Resize"], "while it is in use");
+    assert!(d.resize(99 * G).is_err());
+    // nothing else of the system
+    for v in disk(&c, "nvme0n1").volumes().filter(|v| v.role != Some(Role::Data)) {
+        assert!(v.sizes().is_none() && v.resize(v.size + G).is_err(), "{}", v.device);
+    }
+
+    // FAT cannot; btrfs only while mounted, and not one over two partitions
+    assert!(vol(&disk(&c, "sda"), "sda1").size_problem().unwrap().contains("Only ext4"));
+    c.part("sda", "sda1", STICK, (MIB, 8 * G), ("btrfs", "B"), &[]);
+    let b = |c: &Computer| vol(&disk(c, "sda"), "sda1");
+    assert_eq!(methods(&b(&c).resize(4 * G)), ["Filesystem.Mount", "Filesystem.Resize", "Partition.Resize", "Filesystem.Resize", "Filesystem.Unmount"]);
+    c.part("sda", "sda2", STICK, (9 * G, G), ("btrfs", "B"), &[]);
+    assert_eq!(b(&c).sizes().unwrap().1, 9 * G - MIB, "up to the next one");
+    c.block("sda2", G, STICK, &[("IdUUID", json!("uuid-sda1"))]);
+    assert!(b(&c).sizes().is_none());
+    // without the tool
+    let f = FakeSys::new();
+    f.on("busctl", Out::ok(&computer().json()));
+    assert!(scan(&f).unwrap().iter().flat_map(Disk::volumes).all(|v| v.sizes().is_none()));
+}
+
+#[test]
+fn after_a_failure() {
+    use std::{cell::RefCell, rc::Rc};
+    let mut c = computer();
+    c.mounts("nvme0n1p5", &["/run/media/me/x"]);
+    let v = vol(&disk(&c, "nvme0n1"), "nvme0n1p5");
+    let run_with = |fails: &'static str, reply: R<Variant>| {
+        let (calls, out): (Rc<RefCell<Vec<&str>>>, Rc<RefCell<Option<R<Vec<Variant>>>>>) = Default::default();
+        let (c, o) = (calls.clone(), out.clone());
+        let call: Call = Rc::new(move |s, done| {
+            c.borrow_mut().push(s.method);
+            done(if s.method == fails { reply.clone() } else { Ok(().to_variant()) });
+        });
+        run(call, v.resize(100 << 30).unwrap(), Box::new(move |r| {
+            o.replace(Some(r));
+        }));
+        (calls.take(), out.take().unwrap())
+    };
+    let (calls, out) = run_with("Filesystem.Resize", Err("too small".into()));
+    assert_eq!((calls, out.unwrap_err().as_str()), (vec!["Filesystem.Unmount", "Filesystem.Repair", "Filesystem.Resize", "Filesystem.Mount"], "too small"), "the partition stays as it is");
+    let (calls, out) = run_with("Filesystem.Repair", Ok((false,).to_variant()));
+    assert!(calls == ["Filesystem.Unmount", "Filesystem.Repair", "Filesystem.Mount"] && out.is_err());
+    let (calls, out) = run_with("Filesystem.Unmount", Err("busy".into()));
+    assert!(calls == ["Filesystem.Unmount"] && out.is_err());
+    assert_eq!(run_with("", Ok(().to_variant())).1.unwrap().len(), 6);
 }

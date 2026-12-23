@@ -47,6 +47,26 @@ pub struct Form {
     pub formats: Vec<Format>,
 }
 
+/// The dialog for another size.
+pub struct Resize {
+    pub dialog: adw::AlertDialog,
+    /// in GB
+    pub size: adw::SpinRow,
+    pub note: gtk::Label,
+}
+
+/// The bytes for what is in the dialog; none: as it is.
+fn wanted(gb: f64, now: u64, (min, max): (u64, u64)) -> Option<u64> {
+    // the row shows two digits
+    let is = |bytes: u64| (gb - bytes as f64 / GB).abs() < 0.0051;
+    match () {
+        _ if is(now) => None,
+        _ if is(max) => Some(max),
+        _ if is(min) => Some(min),
+        _ => Some((((gb * GB) as u64 >> 20) << 20).clamp(min, max)),
+    }
+}
+
 /// What the form is for.
 #[derive(Clone)]
 enum Job {
@@ -70,6 +90,7 @@ pub struct Disks {
     open: Rc<RefCell<HashSet<String>>>,
     pub question: RefCell<Option<adw::AlertDialog>>,
     pub last_form: RefCell<Weak<Form>>,
+    pub last_resize: RefCell<Weak<Resize>>,
     pub busy: Cell<bool>,
     stamp: RefCell<String>,
 }
@@ -81,6 +102,8 @@ fn words(e: &str) -> String {
         "It was not allowed. Nothing more was changed".into()
     } else if low.contains("busy") || low.contains("in use") {
         "It is in use. Close the files and apps that use it and try again".into()
+    } else if low.contains("smaller than minimum") || low.contains("no space left") {
+        "Its files do not fit in that size. They are all still there".into()
     } else {
         e.trim().lines().last().unwrap_or("It did not work").to_string()
     }
@@ -107,6 +130,7 @@ impl Disks {
             open: Rc::default(),
             question: RefCell::default(),
             last_form: RefCell::default(),
+            last_resize: RefCell::default(),
             busy: Cell::new(false),
             stamp: RefCell::default(),
         });
@@ -262,11 +286,13 @@ impl Disks {
             info("Device", &v.device);
             info("Partition Name", &v.part_name);
             info("UUID", &v.uuid);
+            info("Size", v.size_problem().unwrap_or(""));
         }
 
         let mut actions = vec![];
         let mut action = |id: &'static str, title: &str, about: &str, shown: bool, run: Box<dyn Fn(&Disks, &Disk, &Volume)>| {
-            if !shown || v.locked.is_some() {
+            // (`sizes` knows what a locked one can)
+            if !shown || (v.locked.is_some() && id != "resize") {
                 return;
             }
             let r = adw::ActionRow::builder().title(title).subtitle(about).activatable(true).build();
@@ -288,6 +314,12 @@ impl Disks {
         action("mount", "Mount", "Makes its files available", v.filesystem && !mounted, Box::new(|p, d, v| p.simple("Mounting…", d, v, Volume::mount, "Its files are in Files now")));
         action("rename", "Rename…", "", v.filesystem, Box::new(|p, d, v| p.ask_name(d, v)));
         action("check", "Check for Errors", "", v.can_check() && advanced, Box::new(|p, d, v| p.check(d, v)));
+        let (min, max) = v.sizes().unwrap_or((v.size, v.size));
+        let about = match max - v.size {
+            0 => "Make it smaller, to have room for another volume".to_string(),
+            more => format!("There is {} of free space behind it", disks::size(more)),
+        };
+        action("resize", "Resize…", &about, max > v.size || (min < v.size && advanced), Box::new(|p, d, v| p.ask_size(d, v)));
         action("format", "Format…", "Deletes everything on it", !v.container, Box::new(|p, d, v| p.form(d, Job::Format(v.clone()))));
         action("delete", "Delete Partition…", "Deletes everything on it and leaves free space", v.partition && advanced, Box::new(|p, d, v| p.ask_delete(d, v)));
         VolumeRow { volume: v.clone(), row, actions }
@@ -316,7 +348,7 @@ impl Disks {
         self.banner.set_title(doing);
         self.banner.set_revealed(true);
         let me = self.me.clone();
-        run(self.cfg.udisks.clone(), steps.into_iter(), vec![], Box::new(move |out| {
+        disks::run(self.cfg.udisks.clone(), steps, Box::new(move |out| {
             let Some(p) = me.upgrade() else { return };
             p.busy.set(false);
             p.content.set_sensitive(true);
@@ -416,6 +448,57 @@ impl Disks {
         self.question.replace(Some(q));
     }
 
+    fn ask_size(&self, d: &Disk, v: &Volume) {
+        let Some((min, max)) = v.sizes() else { return };
+        let now = v.size;
+        let size = adw::SpinRow::with_range(min as f64 / GB, max as f64 / GB, (max as f64 / GB / 100.0).clamp(0.01, 1.0));
+        size.set_title("Size in GB");
+        size.set_subtitle(&format!("From {:.2} to {:.2}", min as f64 / GB, max as f64 / GB));
+        size.set_digits(2);
+        size.set_value(now as f64 / GB);
+        let list = adw::PreferencesGroup::new();
+        list.add(&size);
+        let note = problem_label();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.append(&list);
+        content.append(&note);
+        let dialog = adw::AlertDialog::new(Some(&format!("Resize “{}”?", v.title())), Some("Its files stay. Keep the computer on until it is done."));
+        dialog.set_extra_child(Some(&content));
+        dialog.add_responses(&[("cancel", "Cancel"), ("ok", "Resize")]);
+        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        dialog.set_close_response("cancel");
+        let f = Rc::new(Resize { dialog, size, note });
+
+        let (weak, known) = (Rc::downgrade(&f), v.used.is_some());
+        let check = move || {
+            let Some(f) = weak.upgrade() else { return };
+            let new = wanted(f.size.value(), now, (min, max));
+            f.dialog.set_response_enabled("ok", new.is_some());
+            f.note.set_text(&match new {
+                None => format!("It is {} now", disks::size(now)),
+                Some(n) if n > now => format!("{} larger", disks::size(n - now)),
+                Some(n) => {
+                    let files = if known { "" } else { " Mount it first to see how much is on it: when its files do not fit, nothing is changed." };
+                    format!("{} smaller. Copy the files that matter to another disk first.{files}", disks::size(now - n))
+                }
+            });
+        };
+        check();
+        f.size.connect_value_notify(move |_| check());
+
+        let (me, disk, path) = (self.me.clone(), d.clone(), v.path.clone());
+        let keep = RefCell::new(Some(f.clone()));
+        f.dialog.connect_response(None, move |_, r| {
+            let (Some(p), Some(f)) = (me.upgrade(), keep.take()) else { return };
+            let Some(new) = wanted(f.size.value(), now, (min, max)).filter(|_| r == "ok") else { return };
+            let path = path.clone();
+            p.go("Resizing… Keep the computer on", &disk, Box::new(move |d| find(d, &path)?.resize(new)), |p, _| gui::toast(&p.page, "It has its new size"));
+        });
+        f.dialog.present(Some(&self.page));
+        self.question.replace(Some(f.dialog.clone()));
+        *self.last_resize.borrow_mut() = Rc::downgrade(&f);
+    }
+
     fn form(&self, d: &Disk, job: Job) {
         let (heading, ok, room) = match &job {
             Job::Format(v) => (format!("Format “{}”?", v.title()), "Format", v.size),
@@ -502,19 +585,6 @@ impl Disks {
         self.question.replace(Some(f.dialog.clone()));
         *self.last_form.borrow_mut() = Rc::downgrade(&f);
     }
-}
-
-/// One step after the other, until one fails.
-fn run(call: disks::Call, mut steps: std::vec::IntoIter<Step>, mut replies: Vec<Variant>, done: Box<dyn FnOnce(R<Vec<Variant>>)>) {
-    let Some(step) = steps.next() else { return done(Ok(replies)) };
-    let next = call.clone();
-    call(step, Box::new(move |out| match out {
-        Ok(v) => {
-            replies.push(v);
-            run(next, steps, replies, done);
-        }
-        Err(e) => done(Err(e)),
-    }));
 }
 
 fn problem_label() -> gtk::Label {

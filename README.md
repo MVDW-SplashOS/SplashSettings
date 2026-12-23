@@ -152,8 +152,15 @@ overlay, udisks does not see it mounted), the boot manager, active swap,
 members of a RAID or LVM, and on the system's disk the EFI partition and
 everything with a SplashOS label. A disk with something locked cannot be
 erased. Right before a change the disks are read again, and nothing happens
-when it is not the same disk any more. Resizing and making encrypted volumes
-are not there yet.
+when it is not the same disk any more. Making encrypted volumes is not there yet.
+
+ext4 and Btrfs volumes can be resized when nothing is moved for it: smaller,
+or larger into the free space directly behind them. Shrinking does the file
+system first and then the partition, growing the other way round, so a stop
+half way loses nothing. ext4 is unmounted and checked before it shrinks. The
+volume with the files and apps (`splashos-data`) can grow while the system
+runs; nothing else of the system can be resized. FAT and NTFS need tools that
+are not in the image.
 
 ## Passwords
 
@@ -204,11 +211,11 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a cargo test --offline --test g
 ```
 
 `tests/disks_live.rs` runs the Disks page's steps against the real udisks, on
-a disk image it makes itself. It needs root:
+a disk image it makes itself, so it needs no password:
 
 ```sh
 cargo test --offline --test disks_live --no-run
-run0 target/debug/.../disks_live-... --ignored --nocapture
+target/debug/.../disks_live-... --ignored --nocapture --test-threads=1
 ```
 
 The GUI tests drive every panel against scripted system tools; `-- devices

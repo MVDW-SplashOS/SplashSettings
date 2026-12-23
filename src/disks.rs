@@ -16,6 +16,11 @@ const MIB: u64 = 1 << 20;
 const MIN_FREE: u64 = 16 * MIB;
 /// mkfs.fat and MBR partition tables end here.
 const TIB2: u64 = 2 << 40;
+/// Between a file system and the end of its partition, while that shrinks:
+/// the end may be put a little elsewhere than asked.
+const MARGIN: u64 = 4 * MIB;
+/// Why the volumes that are mounted for the system are locked.
+const RUNNING: &str = "SplashOS is using it";
 const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
 
@@ -29,6 +34,44 @@ pub struct Step {
     /// `Filesystem.Mount`, ... (without org.freedesktop.UDisks2)
     pub method: &'static str,
     pub params: Variant,
+    /// it answers whether all is well, and nothing goes on when it is not
+    pub must: bool,
+    /// also after an earlier step has failed: mounting it again
+    pub always: bool,
+}
+
+impl Step {
+    fn new(path: &str, method: &'static str, params: impl IntoIterator<Item = Variant>) -> Step {
+        Step { path: path.into(), method, params: Variant::tuple_from_iter(params), must: false, always: false }
+    }
+}
+
+/// One step after the other, until one fails. What was unmounted for it is
+/// then still mounted again.
+pub fn run(call: Call, steps: Vec<Step>, done: Box<dyn FnOnce(R<Vec<Variant>>)>) {
+    next(call, steps.into_iter(), vec![], None, done);
+}
+
+fn next(call: Call, mut steps: std::vec::IntoIter<Step>, mut replies: Vec<Variant>, failed: Option<String>, done: Box<dyn FnOnce(R<Vec<Variant>>)>) {
+    // (when the first one fails there is nothing to put back)
+    let step = match failed {
+        Some(_) if replies.is_empty() => None,
+        Some(_) => steps.find(|s| s.always),
+        None => steps.next(),
+    };
+    let Some(step) = step else { return done(failed.map_or(Ok(replies), Err)) };
+    let (after, must) = (call.clone(), step.must);
+    call(step, Box::new(move |out| {
+        let failed = match out {
+            Ok(v) if must && v.get::<(bool,)>() == Some((false,)) => failed.or(Some("There are errors on the volume. Check it for errors first".into())),
+            Ok(v) => {
+                replies.push(v);
+                failed
+            }
+            Err(e) => failed.or(Some(e)),
+        };
+        next(after, steps, replies, failed, done);
+    }));
 }
 
 /// Runs a step; the reply comes back on the main loop.
@@ -99,6 +142,10 @@ pub struct Volume {
     /// firmware's and other systems' small ones
     pub hidden: bool,
     pub locked: Option<&'static str>,
+    /// a partition with a file system SplashOS can resize
+    pub resizable: bool,
+    /// how large the partition can get where it is
+    pub max: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,11 +269,11 @@ impl Volume {
     }
 
     fn step(&self, method: &'static str, params: impl IntoIterator<Item = Variant>) -> Step {
-        Step { path: self.path.clone(), method, params: Variant::tuple_from_iter(params) }
+        Step::new(&self.path, method, params)
     }
 
     fn unmount_steps(&self) -> Vec<Step> {
-        let unmount = |path: &String| Step { path: path.clone(), method: "Filesystem.Unmount", params: Variant::tuple_from_iter([options([])]) };
+        let unmount = |path: &String| Step::new(path, "Filesystem.Unmount", [options([])]);
         let mut steps: Vec<Step> = self.mounts.iter().map(|_| unmount(&self.path)).chain(self.inside.iter().map(unmount)).collect();
         steps.extend(self.unlocked.then(|| self.step("Encrypted.Lock", [options([])])));
         steps
@@ -234,7 +281,7 @@ impl Volume {
 
     /// Mounted again, when it was.
     fn back(&self) -> Option<Step> {
-        (!self.mounts.is_empty()).then(|| self.step("Filesystem.Mount", [options([])]))
+        (!self.mounts.is_empty()).then(|| Step { always: true, ..self.step("Filesystem.Mount", [options([])]) })
     }
 
     pub fn mount(&self) -> R<Vec<Step>> {
@@ -288,6 +335,76 @@ impl Volume {
         let how = format_options(fs, label)?;
         let mut steps = self.unmount_steps();
         steps.push(self.step("Block.Format", [fs.to_variant(), how]));
+        Ok(steps)
+    }
+
+    /// The smallest and the largest size it can get, when it can be resized.
+    /// The volume with the files and apps is in use all the time: it can
+    /// grow, not shrink.
+    pub fn sizes(&self) -> Option<(u64, u64)> {
+        let data = self.role == Some(Role::Data) && self.locked == Some(RUNNING) && !self.mounts.is_empty() && self.fs != "btrfs";
+        if !self.resizable || (self.locked.is_some() && !data) {
+            return None;
+        }
+        let max = if self.max >= self.size + MIN_FREE { self.max } else { self.size };
+        // what a file system needs for itself comes on top of the files;
+        // when they do not fit after all, the file system refuses
+        let least = MARGIN + if self.fs == "btrfs" { 256 * MIB } else { 32 * MIB };
+        let min = match self.used {
+            _ if data => self.size,
+            // (btrfs takes its room in large pieces, some of them twice)
+            Some(u) if self.fs == "btrfs" => least.max(u + u / 10 + (self.size / 4).min(3 << 30)),
+            Some(u) => least.max(u + u / 10 + (self.size / 20).min(1 << 30)),
+            None => least,
+        };
+        let min = min.div_ceil(MIB) * MIB;
+        Some((if min + MIN_FREE <= self.size { min } else { self.size }, max))
+    }
+
+    /// Why somebody who looks for it cannot resize this one.
+    pub fn size_problem(&self) -> Option<&'static str> {
+        let mine = self.locked.is_none() || self.role == Some(Role::Data);
+        match self.sizes() {
+            _ if !mine || !self.partition || self.container => None,
+            None if self.contained => Some("Partitions in an extended partition cannot be resized"),
+            None if !self.resizable => Some("Only ext4 and Btrfs volumes can be resized"),
+            None => Some("It is in use"),
+            Some((min, max)) if (min, max) == (self.size, self.size) => Some(if self.locked.is_some() { "It cannot grow: there is no free space directly behind it" } else { "It is full and there is no free space directly behind it" }),
+            Some(_) => None,
+        }
+    }
+
+    /// Shrinking: first the file system, then the partition around it;
+    /// growing the other way round. So the file system always fits, also
+    /// when it stops half way.
+    pub fn resize(&self, size: u64) -> R<Vec<Step>> {
+        let Some((min, max)) = self.sizes() else {
+            self.free()?;
+            return Err("This volume cannot be resized".into());
+        };
+        if size < min || size > max || size == self.size {
+            return Err("It cannot get this size".into());
+        }
+        let (shrink, mounted) = (size < self.size, !self.mounts.is_empty());
+        let fs = |size: u64| self.step("Filesystem.Resize", [size.to_variant(), options([])]);
+        let (mut steps, mut after) = (vec![], None);
+        if self.fs == "btrfs" {
+            // only while it is mounted
+            if !mounted {
+                steps.push(self.step("Filesystem.Mount", [options([])]));
+                after = Some(Step { always: true, ..self.step("Filesystem.Unmount", [options([])]) });
+            }
+        } else if shrink || !mounted {
+            // only while it is not, and only when it has no errors
+            steps = self.unmount_steps();
+            steps.push(Step { must: true, ..self.step("Filesystem.Repair", [options([])]) });
+            after = self.back();
+        }
+        steps.extend(shrink.then(|| fs(size - MARGIN)));
+        steps.push(self.step("Partition.Resize", [size.to_variant(), options([])]));
+        // (0: all of the partition)
+        steps.push(fs(0));
+        steps.extend(after);
         Ok(steps)
     }
 
@@ -369,7 +486,7 @@ impl Disk {
         // (0: all of it)
         let fill = create(&self.path, MIB, 0, fs, label)?;
         let mut steps = self.unmount_steps();
-        steps.push(Step { path: self.path.clone(), method: "Block.Format", params: Variant::tuple_from_iter([table.to_variant(), options([])]) });
+        steps.push(Step::new(&self.path, "Block.Format", [table.to_variant(), options([])]));
         steps.push(fill);
         Ok(steps)
     }
@@ -378,15 +495,15 @@ impl Disk {
         self.free()?;
         let mut steps = self.unmount_steps();
         let drive = self.drive.clone().filter(|_| self.power_off || self.ejectable).ok_or("This disk cannot be ejected")?;
-        steps.push(Step { path: drive, method: if self.power_off { "Drive.PowerOff" } else { "Drive.Eject" }, params: Variant::tuple_from_iter([options([])]) });
+        steps.push(Step::new(&drive, if self.power_off { "Drive.PowerOff" } else { "Drive.Eject" }, [options([])]));
         Ok(steps)
     }
 }
 
 fn create(disk: &str, offset: u64, size: u64, fs: &str, label: &str) -> R<Step> {
     let none = "".to_variant();
-    let params = Variant::tuple_from_iter([offset.to_variant(), size.to_variant(), none.clone(), none, options([]), fs.to_variant(), format_options(fs, label)?]);
-    Ok(Step { path: disk.into(), method: "PartitionTable.CreatePartitionAndFormat", params })
+    let params = [offset.to_variant(), size.to_variant(), none.clone(), none, options([]), fs.to_variant(), format_options(fs, label)?];
+    Ok(Step::new(disk, "PartitionTable.CreatePartitionAndFormat", params))
 }
 
 // ---------------------------------------------------------------------------
@@ -509,11 +626,20 @@ pub fn scan(sys: &dyn Sys) -> R<Vec<Disk>> {
             _ if disk.read_only => Some("It is write protected"),
             _ => None,
         };
+        room(sys, &mut volumes, &disk);
         disk.parts = with_free(volumes, &disk);
         disks.push((o.is("Block", "HintSystem"), drive.map_or(String::new(), |d| d.text("Drive", "SortKey")), disk));
     }
     disks.sort_by(|a, b| (a.2.removable, &a.1, &a.2.path).cmp(&(b.2.removable, &b.1, &b.2.path)));
     let mut disks: Vec<Disk> = disks.into_iter().map(|d| d.2).collect();
+    // a btrfs over several partitions: udisks would shrink the file system on
+    // another one than the partition
+    let ids: Vec<String> = disks.iter().flat_map(Disk::volumes).filter(|v| v.fs == "btrfs").map(|v| v.uuid.clone()).collect();
+    for p in disks.iter_mut().flat_map(|d| d.parts.iter_mut()) {
+        if let Part::Volume(v) = p {
+            v.resizable &= v.fs != "btrfs" || ids.iter().filter(|i| **i == v.uuid).count() == 1;
+        }
+    }
     usage(sys, &mut disks);
     Ok(disks)
 }
@@ -550,6 +676,8 @@ fn volume(path: &str, o: &Object) -> Volume {
         role,
         hidden: o.is("Block", "HintIgnore") || kind == BIOS_BOOT || matches!(role, Some(Role::Logs | Role::BootManager | Role::Efi)),
         locked: None,
+        resizable: false,
+        max: 0,
     }
 }
 
@@ -572,7 +700,7 @@ fn protect(volumes: &mut [Volume], disk: &Disk, objects: &serde_json::Map<String
         let inside: Vec<&Object> = opened.iter().map(|(_, i)| i).collect();
         let mounts = inside.iter().flat_map(|i| i.get("Filesystem", "MountPoints").as_array().into_iter().flatten().map(bytes)).chain(v.mounts.iter().cloned());
         v.locked = match () {
-            _ if is_root(v, &o) || mounts.into_iter().any(|m| !for_people(&m)) => Some("SplashOS is using it"),
+            _ if is_root(v, &o) || mounts.into_iter().any(|m| !for_people(&m)) => Some(RUNNING),
             _ if o.is("Swapspace", "Active") || inside.iter().any(|i| i.is("Swapspace", "Active")) => Some("It is used as memory"),
             _ if v.usage == "raid" || inside.iter().any(|i| i.text("Block", "IdUsage") == "raid") => Some("It is part of a set of disks"),
             _ if v.role == Some(Role::BootManager) && !disk.removable => Some("The computer starts from it"),
@@ -581,7 +709,7 @@ fn protect(volumes: &mut [Volume], disk: &Disk, objects: &serde_json::Map<String
         };
     }
     // the rest of the system is on the same disk
-    let system = volumes.iter().any(|v| v.locked == Some("SplashOS is using it"));
+    let system = volumes.iter().any(|v| v.locked == Some(RUNNING));
     for v in volumes.iter_mut().filter(|v| system && v.locked.is_none()) {
         let bios = objects.get(&v.path).map(Object).is_some_and(|o| o.text("Partition", "Type") == BIOS_BOOT);
         if v.role.is_some() || bios {
@@ -596,6 +724,27 @@ fn protect(volumes: &mut [Volume], disk: &Disk, objects: &serde_json::Map<String
     }
 }
 
+/// Where the last partition can end.
+fn limit(disk: &Disk) -> u64 {
+    (if disk.table == "dos" { disk.size.min(TIB2) } else { disk.size.saturating_sub(MIB) }) / MIB * MIB
+}
+
+/// What can be resized, and how far it can grow.
+fn room(sys: &dyn Sys, volumes: &mut [Volume], disk: &Disk) {
+    let starts: Vec<u64> = volumes.iter().filter(|v| !v.contained).map(|v| v.offset).collect();
+    for v in volumes.iter_mut() {
+        let tool = match v.fs.as_str() {
+            "ext2" | "ext3" | "ext4" => "resize2fs",
+            "btrfs" => "btrfs",
+            _ => "",
+        };
+        let whole = v.partition && !v.container && !v.contained && !disk.read_only;
+        v.resizable = whole && !tool.is_empty() && sys.which(tool);
+        let end = starts.iter().filter(|s| **s > v.offset).min().map_or(limit(disk), |s| s / MIB * MIB);
+        v.max = end.saturating_sub(v.offset).max(v.size);
+    }
+}
+
 /// The volumes with the room between them.
 fn with_free(volumes: Vec<Volume>, disk: &Disk) -> Vec<Part> {
     // (four is all an MBR has; what is inside of an extended one is not offered)
@@ -604,7 +753,6 @@ fn with_free(volumes: Vec<Volume>, disk: &Disk) -> Vec<Part> {
         return volumes.into_iter().map(Part::Volume).collect();
     }
     let up = |n: u64| n.div_ceil(MIB) * MIB;
-    let limit = if disk.table == "dos" { disk.size.min(TIB2) } else { disk.size.saturating_sub(MIB) } / MIB * MIB;
     let mut parts = Vec::new();
     let mut at = MIB;
     let gap = |from: u64, to: u64| (to > from && to - from >= MIN_FREE).then(|| Part::Free { offset: from, size: to - from });
@@ -615,7 +763,7 @@ fn with_free(volumes: Vec<Volume>, disk: &Disk) -> Vec<Part> {
         }
         parts.push(Part::Volume(v));
     }
-    parts.extend(gap(at, limit));
+    parts.extend(gap(at, limit(disk)));
     parts
 }
 

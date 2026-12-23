@@ -1,13 +1,13 @@
 //! The Disks page's steps against the real udisks, on a disk image of its
-//! own (a loop device). As root, or somebody types the password:
+//! own (a loop device). Who makes the image may change it, without a password:
 //!
 //! ```sh
-//! cargo test --offline --test disks_live --no-run     # then, as root:
-//! target/debug/.../disks_live-... --ignored --nocapture
+//! cargo test --offline --test disks_live --no-run     # then:
+//! target/debug/.../disks_live-... --ignored --nocapture --test-threads=1
 //! ```
 
 use gtk::glib;
-use splash_settings::disks::{real, scan, Disk, Part, Step, Volume};
+use splash_settings::disks::{real, run, scan, Call, Disk, Part, Step, Volume};
 use splash_settings::sys::{RealSys, Sys};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -37,33 +37,118 @@ fn find(file: &Path) -> Option<Disk> {
 }
 
 fn go(what: &str, steps: Result<Vec<Step>, String>) -> Result<Vec<glib::Variant>, String> {
-    let mut replies = vec![];
-    for s in steps? {
-        let method = s.method;
-        let got: Rc<RefCell<Option<Result<glib::Variant, String>>>> = Rc::default();
-        let g = got.clone();
+    let got: Rc<RefCell<Option<Result<Vec<glib::Variant>, String>>>> = Rc::default();
+    let (g, what) = (got.clone(), what.to_string());
+    let call: Call = Rc::new(move |s, done| {
+        let said = format!("{what}: {}", s.method);
         real()(s, Box::new(move |r| {
-            g.replace(Some(r));
+            println!("{said}: {r:?}");
+            done(r);
         }));
-        while got.borrow().is_none() {
-            glib::MainContext::default().iteration(true);
-        }
-        let reply = got.take().unwrap();
-        println!("{what}: {method}: {reply:?}");
-        replies.push(reply?);
+    });
+    run(call, steps?, Box::new(move |r| {
+        g.replace(Some(r));
+    }));
+    while got.borrow().is_none() {
+        glib::MainContext::default().iteration(true);
     }
-    Ok(replies)
+    got.take().unwrap()
 }
 
-#[test]
-#[ignore = "needs udisks and root"]
-fn a_disk_from_start_to_end() {
-    let file = std::env::temp_dir().join(format!("splash-disks-live-{}.img", std::process::id()));
+fn image(name: &str) -> Image {
+    let file = std::env::temp_dir().join(format!("splash-{name}-live-{}.img", std::process::id()));
     std::fs::File::create(&file).unwrap().set_len(1 << 30).unwrap();
     let out = RealSys::patient().run("udisksctl", &["loop-setup", "-f", file.to_str().unwrap()]);
     let device = out.stdout.trim().trim_end_matches('.').rsplit(' ').next().unwrap_or("").to_string();
-    let _image = Image { file: file.clone(), device: device.clone() };
     assert!(out.ok && device.starts_with("/dev/loop"), "{out:?}");
+    Image { file, device }
+}
+
+#[test]
+#[ignore = "needs udisks"]
+fn other_sizes_ext4() {
+    other_sizes("ext4", false);
+}
+
+#[test]
+#[ignore = "needs udisks"]
+fn other_sizes_ext4_mbr() {
+    other_sizes("ext4", true);
+}
+
+#[test]
+#[ignore = "needs udisks"]
+fn other_sizes_btrfs() {
+    other_sizes("btrfs", false);
+}
+
+/// Smaller and larger, with files on it.
+fn other_sizes(fs: &str, removable: bool) {
+    const M: u64 = 1 << 20;
+    let image = image(&format!("{fs}-{removable}"));
+    let look = || find(&image.file).expect("the image");
+    let vol = || look().volumes().next().unwrap().clone();
+    go("erase", Disk { removable, ..look() }.erase(fs, "sizes")).unwrap();
+    go("mount", vol().mount()).unwrap();
+    // 150 MB that can be checked
+    let data: Vec<u8> = (0..150 * M).map(|i| (i ^ (i >> 9)) as u8).collect();
+    std::fs::write(Path::new(&vol().mounts[0]).join("data"), &data).unwrap();
+    // SAFETY: sync has no preconditions
+    unsafe { libc::sync() };
+    let whole = |v: &Volume| {
+        assert!(std::fs::read(Path::new(&v.mounts[0]).join("data")).unwrap() == data, "the file is damaged");
+        // the file system fills the partition
+        let out = RealSys::default().run("df", &["-B1", "--output=size", &v.mounts[0]]);
+        let has: u64 = out.stdout.lines().last().unwrap().trim().parse().unwrap();
+        println!("{fs}: partition {} file system {has}", v.size);
+        assert!(has <= v.size && has > v.size / 10 * 8, "{has} of {}", v.size);
+    };
+    let full = vol().size;
+    for (what, mounted, size) in [("smaller", true, 600 * M), ("larger", true, 800 * M), ("all", true, 0), ("smaller", false, 500 * M), ("larger", false, 700 * M), ("all", false, 0), ("smallest", true, 1)] {
+        if !mounted {
+            go("unmount", vol().unmount()).unwrap();
+        }
+        let (min, max) = vol().sizes().unwrap();
+        let size = match size {
+            0 => max,
+            1 => min,
+            s => s,
+        };
+        go(what, vol().resize(size)).unwrap();
+        let v = vol();
+        assert_eq!((v.size, v.mounts.is_empty()), (size, !mounted), "{fs} {what}");
+        if !mounted {
+            go("mount", v.mount()).unwrap();
+        }
+        whole(&vol());
+    }
+    assert!(vol().size < full);
+    // more on it than would fit: refused, and all is as it was
+    go("all", vol().resize(vol().sizes().unwrap().1)).unwrap();
+    go("unmount", vol().unmount()).unwrap();
+    let before = vol().size;
+    assert!(go("too small", vol().resize(vol().sizes().unwrap().0.max(100 * M))).is_err() || fs == "btrfs");
+    assert_eq!((vol().size, vol().mounts.len()), (before, 0));
+    go("mount", vol().mount()).unwrap();
+    whole(&vol());
+    // room for another one, and that one is in the way
+    go("smaller", vol().resize(500 * M)).unwrap();
+    let Some(Part::Free { offset, size }) = look().parts.last().cloned() else { panic!("no room: {:?}", look().parts) };
+    go("create", look().create(offset, size, "ext4", "two")).unwrap();
+    assert!(vol().sizes().unwrap().1 == vol().size && vol().resize(600 * M).is_err());
+    whole(&vol());
+    go("unmount", vol().unmount()).unwrap();
+    if fs != "btrfs" {
+        let good = go("check", vol().check()).unwrap();
+        assert_eq!(good[0].get::<(bool,)>(), Some((true,)));
+    }
+}
+
+#[test]
+#[ignore = "needs udisks"]
+fn a_disk_from_start_to_end() {
+    let image = image("disks");
+    let file = image.file.clone();
 
     let look = || find(&file).expect("the image");
     let volumes = || look().volumes().cloned().collect::<Vec<Volume>>();
