@@ -420,6 +420,13 @@ pub fn discover(dirs: &Dirs) -> Vec<App> {
     apps
 }
 
+/// A part of the system that declares settings but is no app one can start:
+/// it has no desktop file, so its name and icon come from here.
+pub fn part(id: &str, name: &str, icon: &str, dirs: &Dirs) -> Option<App> {
+    let declaration = declarations(id, Path::new(""), None, dirs).into_iter().find(|p| p.is_file())?;
+    Some(App { id: id.into(), name: name.into(), icon: Some(icon.into()), declaration, values: values_path(id, None, dirs), bus_name: id.into() })
+}
+
 fn app(id: &str, desktop: &Path, dirs: &Dirs) -> Option<App> {
     let kf = glib::KeyFile::new();
     kf.load_from_file(desktop, glib::KeyFileFlags::NONE).ok()?;

@@ -1196,6 +1196,37 @@ fn app_settings(app: &adw::Application) {
     settle();
 }
 
+/// The icons on the desktop: SplashShell declares them, without being an app.
+fn desktop(app: &adw::Application) {
+    let w = world("desktop");
+    let win = open(app, &w, "appearance");
+    assert!(win.panels.iter().all(|p| p.id != "desktop"), "without a shell that declares it");
+    win.window.close();
+    let file = w.tmp.path("share/splashos/settings/com.splashos.Shell.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let switch = |key: &str, on: bool, when: &str| format!(r#"{{"key": "{key}", "type": "switch", "title": "{key}", "default": {on}{when}}}"#);
+    let when = r#", "enabled_when": {"desktop-icons": true}"#;
+    std::fs::write(&file, format!(r#"{{"api": 1, "groups": [{{"title": "Icons", "settings": [{}, {}]}}]}}"#, switch("desktop-icons", false, ""), switch("desktop-trash", true, when))).unwrap();
+
+    let win = open(app, &w, "desktop");
+    let ids: Vec<&str> = win.panels.iter().map(|p| p.id.as_str()).collect();
+    let at = ids.iter().position(|i| *i == "desktop").unwrap();
+    assert_eq!((ids[at - 1], ids.iter().any(|i| i.starts_with("app/"))), ("appearance", false), "{ids:?}");
+    let panel = win.panel("desktop");
+    assert_eq!(panel.title, "Desktop");
+    let p = panel.get::<AppPanel>();
+    let rows = p.rows.borrow();
+    let (Row::Switch(icons), Row::Switch(trash)) = (&rows[0].1, &rows[1].1) else { panic!("not switches") };
+    assert_eq!((icons.is_active(), trash.is_active(), trash.is_sensitive()), (false, true, false));
+    icons.set_active(true);
+    assert!(trash.is_sensitive());
+    trash.set_active(false);
+    let values = std::fs::read_to_string(w.tmp.path("home/.config/splashos/settings/com.splashos.Shell.json")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&values).unwrap(), json!({"desktop-icons": true, "desktop-trash": false}));
+    win.window.close();
+    settle();
+}
+
 fn main() {
     // only ever the virtual display: with WAYLAND_DISPLAY set GTK would
     // open the test windows on the developer's real desktop
@@ -1210,7 +1241,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 15] = [
+        let scenarios: [(&str, Scenario); 16] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -1226,6 +1257,7 @@ fn main() {
             ("accounts", accounts),
             ("the accounts service", accounts_service),
             ("settings of apps", app_settings),
+            ("desktop", desktop),
         ];
         for (name, s) in scenarios {
             eprintln!("gui: {name}");

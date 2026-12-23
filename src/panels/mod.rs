@@ -43,6 +43,12 @@ fn panel<T: 'static>(id: &'static str, title: &'static str, icon: &'static str, 
     Panel { id: id.into(), title: title.into(), icon: gtk::gio::ThemedIcon::new(icon).into(), page, refresh: Rc::new(move || refresh(&s)), state }
 }
 
+/// The panel of settings that are declared.
+fn declared(id: String, a: Rc<apps::AppPanel>) -> Panel {
+    let s = a.clone();
+    Panel { id, title: a.app.name.clone(), icon: a.app.gicon(), page: a.page.clone(), refresh: Rc::new(move || s.refresh()), state: a }
+}
+
 /// The prefix of the panels of apps.
 pub const APP_PREFIX: &str = "app/";
 
@@ -71,18 +77,13 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
         panel("privacy", "Privacy", "preferences-system-privacy-symbolic", privacy.page.clone(), privacy, privacy::Privacy::refresh),
         panel("about", "About", "help-about-symbolic", about.page.clone(), about, about::About::refresh),
     ];
-    // then the apps, under their own heading
-    for a in apps::all(cfg) {
-        let s = a.clone();
-        all.push(Panel {
-            id: format!("{APP_PREFIX}{}", a.app.id),
-            title: a.app.name.clone(),
-            icon: a.app.gicon(),
-            page: a.page.clone(),
-            refresh: Rc::new(move || s.refresh()),
-            state: a,
-        });
+    // icons on the desktop: what SplashShell declares
+    if let Some(desktop) = apps::desktop(cfg) {
+        let after = all.iter().position(|p| p.id == "appearance").map_or(all.len(), |i| i + 1);
+        all.insert(after, declared("desktop".into(), desktop));
     }
+    // then the apps, under their own heading
+    all.extend(apps::all(cfg).into_iter().map(|a| declared(format!("{APP_PREFIX}{}", a.app.id), a)));
     all
 }
 

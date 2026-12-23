@@ -10,6 +10,7 @@ desktop, so it doesn't use GNOME Settings.
 | Displays | the `splash-displays` Wayfire plugin of SplashShell, over Wayfire's IPC (`$WAYFIRE_SOCKET`) |
 | Sound | PipeWire / PulseAudio (`pactl`) |
 | Appearance | dark style and accent colour (`gsettings`) |
+| Desktop | the icons on the desktop, declared by SplashShell (`com.splashos.Shell`, see below) |
 | Devices | `/sys` and udev, `splash-devices` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |

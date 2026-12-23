@@ -311,6 +311,12 @@ pub fn real_activate() -> Activate {
     })
 }
 
+/// The panel of the desktop: SplashShell declares it (its data/settings/).
+pub fn desktop(cfg: &Rc<Config>) -> Option<Rc<AppPanel>> {
+    let dirs = appsettings::Dirs::from_sys(&*cfg.sys);
+    appsettings::part("com.splashos.Shell", "Desktop", "user-desktop-symbolic", &dirs).map(|app| AppPanel::new(cfg, app))
+}
+
 /// A panel for every app that declares settings, by name.
 pub fn all(cfg: &Rc<Config>) -> Vec<Rc<AppPanel>> {
     appsettings::discover(&appsettings::Dirs::from_sys(&*cfg.sys)).into_iter().map(|app| AppPanel::new(cfg, app)).collect()
