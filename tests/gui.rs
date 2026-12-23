@@ -741,6 +741,28 @@ fn appearance(app: &adw::Application) {
     w.sys.first("gsettings get org.gnome.desktop.interface accent-color", Out::fail("No such key"));
     (win.panel("appearance").refresh)();
     assert!(!a.accent_group.is_visible());
+
+    // effects: all of them at first
+    w.sys.on("gsettings get org.gnome.desktop.interface enable-animations", Out::ok("true\n"));
+    w.sys.on("gsettings get com.splashos.desktop reduced-graphics", Out::ok("false\n"));
+    w.sys.calls.borrow_mut().clear();
+    (win.panel("appearance").refresh)();
+    assert!(!a.less_motion.is_active() && a.less_graphics.is_visible() && !a.less_graphics.is_active());
+    assert!(!w.sys.ran("gsettings set"), "showing them changes nothing");
+    a.less_motion.set_active(true);
+    assert!(w.sys.ran("gsettings set org.gnome.desktop.interface enable-animations false"));
+    a.less_motion.set_active(false);
+    assert!(w.sys.ran("gsettings set org.gnome.desktop.interface enable-animations true"));
+    a.less_graphics.set_active(true);
+    assert!(w.sys.ran("gsettings set com.splashos.desktop reduced-graphics true"));
+    a.less_graphics.set_active(false);
+    assert!(w.sys.ran("gsettings set com.splashos.desktop reduced-graphics false"));
+    // changed elsewhere, and a SplashAdwaita without the key
+    w.sys.calls.borrow_mut().clear();
+    w.sys.first("gsettings get org.gnome.desktop.interface enable-animations", Out::ok("false\n"));
+    w.sys.first("gsettings get com.splashos.desktop reduced-graphics", Out::fail("No such schema"));
+    (win.panel("appearance").refresh)();
+    assert!(a.less_motion.is_active() && !a.less_graphics.is_visible() && !w.sys.ran("gsettings set"));
     win.window.close();
 }
 

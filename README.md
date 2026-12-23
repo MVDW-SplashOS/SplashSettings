@@ -9,7 +9,7 @@ desktop, so it doesn't use GNOME Settings.
 | Bluetooth | BlueZ (`bluetoothctl`) |
 | Displays | the `splash-displays` Wayfire plugin of SplashShell, over Wayfire's IPC (`$WAYFIRE_SOCKET`) |
 | Sound | PipeWire / PulseAudio (`pactl`) |
-| Appearance | dark style and accent colour (`gsettings`) |
+| Appearance | dark style, accent colour, Reduced Animations and Reduced Graphics (`gsettings`; the last is SplashAdwaita's `com.splashos.desktop`) |
 | Desktop | the icons on the desktop, declared by SplashShell (`com.splashos.Shell`, see below) |
 | Devices | `/sys` and udev, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
 | Date & Time | `timedatectl` |
