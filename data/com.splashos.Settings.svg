@@ -1,9 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9aa1ad"/><stop offset="1" stop-color="#565c68"/></linearGradient></defs>
-  <rect x="8" y="10" width="112" height="112" rx="26" fill="#000" opacity=".18"/>
-  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#g)"/>
-  <rect x="8.75" y="8.75" width="110.5" height="110.5" rx="25.25" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="1.5"/>
-  <g stroke="#fff" stroke-width="15" stroke-linecap="round"><path d="M64 33.5v61M33.5 64h61M42.4 42.4l43.2 43.2M85.6 42.4L42.4 85.6"/></g>
-  <circle cx="64" cy="64" r="27" fill="#fff"/>
-  <circle cx="64" cy="64" r="12" fill="#747b87"/>
+  <!-- Settings: a gear, in the style of Surf's icon -->
+  <defs>
+    <radialGradient id="g1" gradientUnits="userSpaceOnUse" cx="18" cy="22" r="122"><stop offset="0" stop-color="#b9c3d4"/><stop offset="1" stop-color="#5d6a82"/></radialGradient>
+    <linearGradient id="g2" gradientUnits="userSpaceOnUse" x1="35.2" y1="35.2" x2="97.6" y2="97.6"><stop offset="0" stop-color="#4c5871" stop-opacity="1"/><stop offset="1" stop-color="#95a2ba" stop-opacity="1"/></linearGradient>
+    <filter id="g3" color-interpolation-filters="sRGB" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur in="SourceAlpha" stdDeviation="2.4"/><feOffset dx="-1" dy="1.5" result="o"/><feFlood flood-color="#141c2e" flood-opacity="0.25"/><feComposite in2="o" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <linearGradient id="g4" gradientUnits="userSpaceOnUse" x1="16" y1="83.2" x2="97.6" y2="30.4"><stop offset="0" stop-color="#f0f4fb" stop-opacity="0.25"/><stop offset="1" stop-color="#f0f4fb" stop-opacity="0.95"/></linearGradient>
+    <radialGradient id="g5" gradientUnits="userSpaceOnUse" cx="50" cy="44" r="66"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#b3c0d6"/></radialGradient>
+    <filter id="g6" color-interpolation-filters="sRGB" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur in="SourceAlpha" stdDeviation="2.8"/><feOffset dx="-1.5" dy="2.5" result="o"/><feFlood flood-color="#141c2e" flood-opacity="0.45"/><feComposite in2="o" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <radialGradient id="g7" gradientUnits="userSpaceOnUse" cx="62" cy="61" r="9"><stop offset="0" stop-color="#8fd0ff"/><stop offset="1" stop-color="#1a78f2"/></radialGradient>
+    <filter id="g8" color-interpolation-filters="sRGB" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur in="SourceAlpha" stdDeviation="1.2"/><feOffset dx="-0.5" dy="1" result="o"/><feFlood flood-color="#141c2e" flood-opacity="0.35"/><feComposite in2="o" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="23.6" fill="url(#g1)"/>
+  <circle cx="64" cy="64" r="48" fill="url(#g2)" filter="url(#g3)"/>
+  <path d="M21.62 86.53A48 48 0 0 1 100.77 33.15A5.04 5.04 0 0 1 93.05 39.63L88.15 34.7L82.48 30.67L76.17 27.63L69.38 25.69L62.29 24.93L55.09 25.4L47.97 27.13L41.14 30.12L34.84 34.32L29.27 39.68L24.65 46.07L21.17 53.32L19.01 61.25L18.31 69.61L19.16 78.14L21.62 86.53z" fill="url(#g4)"/>
+  <path fill-rule="evenodd" d="M57.7 37.75L58.83 29.38L69.17 29.38L70.3 37.75L78.11 40.98L84.82 35.87L92.13 43.18L87.02 49.89L90.25 57.7L98.62 58.83L98.62 69.17L90.25 70.3L87.02 78.11L92.13 84.82L84.82 92.13L78.11 87.02L70.3 90.25L69.17 98.62L58.83 98.62L57.7 90.25L49.89 87.02L43.18 92.13L35.87 84.82L40.98 78.11L37.75 70.3L29.38 69.17L29.38 58.83L37.75 57.7L40.98 49.89L35.87 43.18L43.18 35.87L49.89 40.98zM64 51a13 13 0 1 0 0 26a13 13 0 1 0 0-26z" fill="url(#g5)" stroke="url(#g5)" stroke-width="4" stroke-linejoin="round" filter="url(#g6)"/>
+  <circle cx="64" cy="64" r="6" fill="url(#g7)" filter="url(#g8)"/>
 </svg>
