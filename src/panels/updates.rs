@@ -24,6 +24,10 @@ pub enum Phase {
     Idle,
     Checking,
     UpToDate,
+    /// the server answers, but has no image for this version
+    NonePublished,
+    /// no usable answer from the server
+    CheckFailed(String),
     Available(Manifest),
     Downloading(Manifest),
     Staging,
@@ -179,6 +183,8 @@ impl Updates {
             Phase::Idle => ("Updates".into(), String::new(), Some("Check for Updates"), None),
             Phase::Checking => ("Checking for updates…".into(), String::new(), None, None),
             Phase::UpToDate => ("SplashOS is up to date".into(), String::new(), Some("Check Again"), None),
+            Phase::NonePublished => ("No updates yet".into(), "Nothing has been published for this version of SplashOS.".into(), Some("Check Again"), None),
+            Phase::CheckFailed(e) => ("Could not check for updates".into(), e.clone(), Some("Try Again"), None),
             Phase::Available(m) => {
                 let d = m.download_for(&self.current());
                 let size = match (&d.from, d.size, m.size) {
@@ -297,8 +303,10 @@ impl Updates {
             let Some(u) = me.upgrade() else { return };
             let current = u.current();
             u.set(match out.ok.then(|| Manifest::parse(&out.stdout, &url2)) {
-                None => Phase::Error("Could not reach the update server".into()),
-                Some(Err(e)) => Phase::Error(e),
+                // curl -f: "The requested URL returned error: 404"
+                None if out.stderr.trim_end().ends_with("error: 404") => Phase::NonePublished,
+                None => Phase::CheckFailed("Could not reach the update server".into()),
+                Some(Err(e)) => Phase::CheckFailed(e),
                 Some(Ok(m)) if m.is_newer_than(&current) => Phase::Available(m),
                 Some(Ok(_)) => Phase::UpToDate,
             });

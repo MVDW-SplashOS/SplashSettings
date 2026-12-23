@@ -1256,10 +1256,16 @@ fn updates_from_server(app: &adw::Application) {
     assert_eq!(u.action.label().as_deref(), Some("Check Again"));
     w.slow.first(&format!("{curl} -fsSL"), Out::fail("Could not resolve host"));
     u.action.emit_clicked();
-    spin("unreachable", || *u.phase.borrow() == Phase::Error("Could not reach the update server".into()));
+    spin("unreachable", || *u.phase.borrow() == Phase::CheckFailed("Could not reach the update server".into()));
+    assert_eq!(u.state.title(), "Could not check for updates");
+    // a server without an image for this version
+    w.slow.first(&format!("{curl} -fsSL"), Out::fail("curl: (22) The requested URL returned error: 404\n"));
+    u.action.emit_clicked();
+    spin("none published", || *u.phase.borrow() == Phase::NonePublished);
+    assert!(u.state.title() == "No updates yet" && u.action.is_visible());
     w.slow.first(&format!("{curl} -fsSL"), Out::ok("<html>"));
     u.check();
-    spin("garbage", || *u.phase.borrow() == Phase::Error("The update server sent an unreadable answer".into()));
+    spin("garbage", || *u.phase.borrow() == Phase::CheckFailed("The update server sent an unreadable answer".into()));
     // the helper refuses status (no pkexec agent): still the running version
     w.slow.first("helper status", Out::fail("No authentication agent found"));
     w.slow.first(&format!("{curl} -fsSL"), Out::ok(&manifest("0.0.1", "u")));
