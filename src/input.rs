@@ -186,6 +186,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 6] = [
             ("command/always_binding_run", "Search"),
             ("command/always_binding_quick_settings", "Open Quick Settings"),
             ("command/always_binding_calendar", "Open the Calendar and Notifications"),
+            ("command/always_binding_passwords", "Fill In a Password"),
             ("command/always_binding_dash_1", "Open the First App of the Dash"),
             ("command/always_binding_terminal", "Open a Terminal"),
         ],
