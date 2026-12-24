@@ -8,4 +8,5 @@ them. The others are in SplashKit, `splash-remote/logos`.
 - `bitwarden.svg`: github.com/bitwarden/brand, `icons/icon.svg`
 - `1password.svg`, `1password-dark.svg`: 1password.com, `favicon/icon-v2.svg` and `icon-v2-light.svg`
 - `proton-pass.svg`: Proton Pass for Linux, `assets/logo.svg`
+- `passbolt.svg`: github.com/passbolt/passbolt_styleguide, the mark in `src/img/logo/logo.svg`
 - `keepassxc.svg`: github.com/keepassxreboot/keepassxc, its app icon

@@ -1517,7 +1517,8 @@ impl FakePasswords {
             s.borrow_mut().push(what);
             call.return_value(Some(&answer));
         }).build().unwrap();
-        bus.call_sync(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", Some(&(NAME, 4u32).to_variant()), None, gio::DBusCallFlags::NONE, 5000, gio::Cancellable::NONE).unwrap();
+        let r = bus.call_sync(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", Some(&(NAME, 4u32).to_variant()), None, gio::DBusCallFlags::NONE, 5000, gio::Cancellable::NONE).unwrap();
+        assert_eq!(r.get::<(u32,)>(), Some((1,)), "the real Passwords is on this bus: give the tests one of their own");
         FakePasswords { bus, id: Some(id), said, to }
     }
 
@@ -1573,6 +1574,31 @@ fn real_passwords(app: &adw::Application) {
     press(&win.window, "Disconnect");
     spin("disconnected", || m.rows.borrow().is_empty() && m.detail.borrow().is_none());
     assert_eq!(std::fs::read_to_string(passwords::file()).unwrap().trim(), "[]");
+
+    // a Passbolt server that wants codes, with a user whose passphrase is "other horse"
+    if let (Ok(server), Ok(kit), Ok(key)) = (std::env::var("SPLASH_PASSBOLT"), std::env::var("SPLASH_PASSBOLT_KIT"), std::env::var("SPLASH_PASSBOLT_KEY")) {
+        m.add.emit_by_name::<()>("activated", &[]);
+        settle();
+        let d = m.choosing.borrow().clone().unwrap();
+        find(d.upcast_ref(), "Passbolt").downcast::<adw::ActionRow>().unwrap().emit_by_name::<()>("activated", &[]);
+        settle();
+        let f = m.form.borrow().clone().unwrap();
+        let fill = |r: &str, v: &str| find(f.dialog.upcast_ref(), r).downcast::<adw::EntryRow>().unwrap().set_text(v);
+        fill("Server Address", &server);
+        f.set_file("key-file", &kit);
+        fill("Passphrase", "wrong");
+        f.go.emit_clicked();
+        spin("refused", || says(f.dialog.upcast_ref(), "The passphrase is not right"));
+        fill("Passphrase", "other horse");
+        f.go.emit_clicked();
+        spin("a key", || f.code.is_mapped());
+        f.code.set_text(&key);
+        f.code.emit_by_name::<()>("entry-activated", &[]);
+        spin("the dialog is closed", || m.form.borrow().is_none());
+        spin("connected", || { m.refresh(); m.rows.borrow().len() == 1 });
+        assert_eq!(m.rows.borrow()[0].1.subtitle().unwrap(), "mfa@example.org · 0 logins");
+        picture("managers-real-passbolt");
+    }
     win.window.close();
 }
 
@@ -1656,6 +1682,24 @@ fn password_managers(app: &adw::Application) {
     service.told("Cancel job");
     spin("the form is gone", || m.form.borrow().is_none());
     drop(f);
+    // Passbolt: a server, a file and a passphrase
+    let f = start("Passbolt");
+    fill("Server Address", "https://pass.example.org");
+    fill("Passphrase", "secret");
+    assert!(!f.go.is_sensitive());
+    f.set_file("key-file", "/home/me/passbolt-recovery-kit.asc");
+    assert!(f.go.is_sensitive());
+    picture("managers-passbolt");
+    f.go.emit_clicked();
+    service.told("Connect {\"key-file\":\"/home/me/passbolt-recovery-kit.asc\",\"kind\":\"passbolt\",\"password\":\"secret\",\"server\":\"https://pass.example.org\"}");
+    service.step("code", "Passbolt asks for one-time codes. Give the key they are made with, not a code");
+    spin("a key", || f.code.is_mapped());
+    assert_eq!(f.code.title(), "Key");
+    picture("managers-passbolt-key");
+    f.dialog.close();
+    service.told("Cancel job");
+    spin("the form is gone", || m.form.borrow().is_none());
+    drop(f);
     // the unlocking was given up: nothing is wrong
     let f = start("1Password");
     assert!(!f.go.is_sensitive());
@@ -1674,9 +1718,9 @@ fn password_managers(app: &adw::Application) {
     drop(f);
 
     // all of them; one has a problem
-    write(json!([bitwarden, {"id": "b", "kind": "one-password", "account": "me@work.example", "server": "work.1password.com", "synced": now, "error": "", "logins": 1}, {"id": "c", "kind": "proton-pass", "account": "me@proton.example", "synced": now, "logins": 7}, {"id": "d", "kind": "keepass", "account": "/home/me/My & Co.kdbx", "synced": 0, "error": "The file is not there", "logins": 0}]));
-    spin("all", || rows().len() == 4);
-    assert_eq!(rows()[1..], ["1Password: me@work.example · 1 login", "Proton Pass: me@proton.example · 7 logins", "KeePass: My & Co.kdbx · The file is not there"]);
+    write(json!([bitwarden, {"id": "b", "kind": "one-password", "account": "me@work.example", "server": "work.1password.com", "synced": now, "error": "", "logins": 1}, {"id": "c", "kind": "proton-pass", "account": "me@proton.example", "synced": now, "logins": 7}, {"id": "e", "kind": "passbolt", "account": "me@team.example", "server": "https://pass.example.org", "synced": now, "logins": 12}, {"id": "d", "kind": "keepass", "account": "/home/me/My & Co.kdbx", "synced": 0, "error": "The file is not there", "logins": 0}]));
+    spin("all", || rows().len() == 5);
+    assert_eq!(rows()[1..], ["1Password: me@work.example · 1 login", "Proton Pass: me@proton.example · 7 logins", "Passbolt: me@team.example · 12 logins", "KeePass: My & Co.kdbx · The file is not there"]);
     // (down to it)
     m.add.grab_focus();
     settle();
@@ -1693,7 +1737,7 @@ fn password_managers(app: &adw::Application) {
         m.detail.borrow().clone().unwrap()
     };
     // once more, with what is known of it
-    let d = detail(3);
+    let d = detail(4);
     assert!(d.again.is_visible() && d.synced.subtitle().unwrap() == "The file is not there");
     activate(&d.again);
     settle();

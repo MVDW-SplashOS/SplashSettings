@@ -40,7 +40,7 @@ pub struct Kind {
     note: &'static str,
 }
 
-pub const KINDS: [Kind; 4] = [
+pub const KINDS: [Kind; 5] = [
     Kind {
         id: "bitwarden",
         name: "Bitwarden",
@@ -64,6 +64,14 @@ pub const KINDS: [Kind; 4] = [
         fields: &[],
         more: &[],
         note: "You sign in on Proton's own page, in the browser. Proton lets only accounts with a paid plan do this.",
+    },
+    Kind {
+        id: "passbolt",
+        name: "Passbolt",
+        about: "The server of your team, or of your own",
+        fields: &[Field::Text("server", "Server Address"), Field::File("key-file", "Recovery Kit"), Field::Secret("password", "Passphrase")],
+        more: &[],
+        note: "The recovery kit is the file with your private key that Passbolt gave you. You can download it again in Passbolt, in your profile under Keys Inspector. Passbolt asks for the key each time, so it is kept with your passphrase: encrypted, in Passwords.",
     },
     Kind {
         id: "keepass",
@@ -133,6 +141,7 @@ fn logo(id: &str) -> gtk::Image {
         "bitwarden" => gui::logo(include_bytes!("../../data/logos/bitwarden.svg"), None),
         "one-password" => gui::logo(include_bytes!("../../data/logos/1password.svg"), Some(include_bytes!("../../data/logos/1password-dark.svg"))),
         "proton-pass" => gui::logo(include_bytes!("../../data/logos/proton-pass.svg"), None),
+        "passbolt" => gui::logo(include_bytes!("../../data/logos/passbolt.svg"), None),
         _ => gui::logo(include_bytes!("../../data/logos/keepassxc.svg"), None),
     }
 }
@@ -269,7 +278,7 @@ impl Form {
         let open = gui::button("Open the Page Again", "pill");
         open.set_halign(gtk::Align::Center);
         let asked = gui::group("", "");
-        let code = adw::EntryRow::builder().title("Code").show_apply_button(false).build();
+        let code = adw::EntryRow::builder().title(if kind.id == "passbolt" { "Key" } else { "Code" }).show_apply_button(false).build();
         let send = gui::button("Continue", "suggested-action");
         code.add_suffix(&send);
         asked.add(&code);
@@ -543,7 +552,7 @@ impl Managers {
         let open = gui::button("Open Passwords", "flat");
         open.set_valign(gtk::Align::Start);
         group.set_header_suffix(Some(&open));
-        let add = gui::next("Connect a Password Manager…", "Bitwarden, 1Password, Proton Pass and KeePass");
+        let add = gui::next("Connect a Password Manager…", "Bitwarden, 1Password, Proton Pass, Passbolt and KeePass");
         group.add(&add);
         let m = Rc::new_cyclic(|me| Managers { cfg: cfg.clone(), me: me.clone(), group, add, rows: RefCell::default(), choosing: RefCell::default(), form: RefCell::default(), detail: RefCell::default(), watch: RefCell::default() });
         let me = m.me.clone();
