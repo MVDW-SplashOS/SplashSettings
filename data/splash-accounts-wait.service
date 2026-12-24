@@ -1,0 +1,12 @@
+[Unit]
+Description=Waits for apps that are sent to this computer
+# as the sync, which starts it
+ConditionUser=!@system
+ConditionPathExists=%h/.local/share/splashos/accounts/splashos.json
+
+[Service]
+ExecStart=/usr/bin/splash-accounts --wait
+Restart=on-failure
+RestartSec=60
+Slice=background.slice
+Nice=10

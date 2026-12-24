@@ -5,6 +5,8 @@ ConditionUser=!@system
 ConditionPathExists=%h/.local/share/splashos/accounts/splashos.json
 # many apps one after another is nothing strange
 StartLimitIntervalSec=0
+# from now on an app that is sent here is installed at once
+Wants=splash-accounts-wait.service
 
 [Service]
 Type=oneshot

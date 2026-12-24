@@ -4,7 +4,8 @@
 //!
 //! `splash-accounts --sync` runs [`run`] every quarter of an hour
 //! (data/splash-accounts-sync.timer), when an app was installed or removed
-//! (splash-accounts-sync.path) and when Settings asks. It makes the linked
+//! (splash-accounts-sync.path), when one is sent to this computer
+//! (splash-accounts-wait.service) and when Settings asks. It makes the linked
 //! accounts and some settings the same as in the account, says which apps are
 //! here, and installs apps that were sent to this computer. The account keeps
 //! the list of apps, so a new install can have them back: Settings asks after
@@ -267,9 +268,11 @@ fn only_one(dir: &Path) -> Option<std::fs::File> {
 pub async fn once(cloud: &Cloud, sys: &dyn Sys, say: &dyn Fn(&str, &str)) -> Result<(), Wrong> {
     let Some(_only) = cloud.session().and_then(|_| only_one(&cloud.store.0)) else { return Ok(()) };
     // the apps it installed belong in the account too, and the path unit does
-    // not see what happens while this runs
-    if pass(cloud, sys, say).await? {
-        pass(cloud, sys, say).await?;
+    // not see what happens while this runs; more may have been sent meanwhile
+    for _ in 0..10 {
+        if !pass(cloud, sys, say).await? {
+            break;
+        }
     }
     Ok(())
 }
@@ -335,7 +338,9 @@ async fn pass(cloud: &Cloud, sys: &dyn Sys, say: &dyn Fn(&str, &str)) -> Result<
     let mut installed = false;
     for s in &sent {
         let from = &s.from;
-        match install(sys, &s.app) {
+        let result = install(sys, &s.app);
+        let done = result.is_ok();
+        match result {
             Ok(()) => {
                 installed = true;
                 let name = sys.run("flatpak", &["info", &s.app]).stdout.lines().find(|l| !l.trim().is_empty()).map_or(s.app.clone(), |l| l.split(" - ").next().unwrap_or(l).trim().into());
@@ -357,8 +362,11 @@ async fn pass(cloud: &Cloud, sys: &dyn Sys, say: &dyn Fn(&str, &str)) -> Result<
                 });
             }
         }
-        tries.remove(&s.app);
-        session.received(s).await?;
+        // who sent it sees what became of it
+        match tries.remove(&s.app) {
+            Some(_) if !done => session.refused(s).await?,
+            _ => session.received(s).await?,
+        }
     }
     match &back[..] {
         [] => {}
@@ -370,6 +378,60 @@ async fn pass(cloud: &Cloud, sys: &dyn Sys, say: &dyn Fn(&str, &str)) -> Result<
         kept(&file);
     }
     Ok(installed)
+}
+
+/// Waits until an app is sent to this computer, for at most half a minute, and
+/// starts the sync for it. `since` is where it was. False: nothing to wait for.
+pub async fn wait(cloud: &Cloud, sys: &dyn Sys, since: &mut i64) -> Result<bool, Wrong> {
+    let Some(session) = cloud.session().filter(|_| cloud.syncs(Part::Apps)) else { return Ok(false) };
+    // the first sync finds out which device this is
+    let Some(device) = read_values(&cloud.memory_file()).get("device").and_then(Value::as_i64) else { return Ok(true) };
+    let start = || {
+        let out = sys.run("systemctl", &["--user", "start", "splash-accounts-sync.service"]);
+        if !out.ok {
+            eprintln!("splash-accounts: {}", out.stderr.trim());
+        }
+    };
+    let (clock, items) = session.changes(*since, 25).await?;
+    *since = clock;
+    let sent = sync::for_device(&items, device);
+    if !sent.is_empty() {
+        start();
+        // it may have been busy already, and not have seen this one
+        let (_, now) = session.items(0).await?;
+        if sync::for_device(&now, device).iter().any(|s| sent.contains(s)) {
+            start();
+        }
+    }
+    Ok(true)
+}
+
+/// `--wait`: for as long as somebody is signed in.
+pub fn run_wait() -> glib::ExitCode {
+    let sys = RealSys::patient();
+    let cloud = Cloud::new(&sys);
+    let now = || glib::monotonic_time() / 1_000_000;
+    let (mut since, mut who, mut pause) = (0, cloud.session(), 0u64);
+    glib::MainContext::default().block_on(async {
+        loop {
+            let begun = now();
+            match wait(&cloud, &sys, &mut since).await {
+                Ok(true) => pause = 0,
+                Ok(false) => return glib::ExitCode::SUCCESS,
+                // the sync says it, and signs out
+                Err(Wrong::SignedOut) => return glib::ExitCode::SUCCESS,
+                // no connection: ask less and less often
+                Err(_) => pause = (pause * 2).clamp(15, 300),
+            }
+            let s = cloud.session();
+            if s != who {
+                (since, who) = (0, s);
+            }
+            // also when the server answers at once
+            let rest = pause.max(5u64.saturating_sub((now() - begun) as u64));
+            glib::timeout_future_seconds(rest as u32).await;
+        }
+    })
 }
 
 pub fn run() -> glib::ExitCode {

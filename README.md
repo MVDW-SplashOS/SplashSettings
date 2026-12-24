@@ -106,6 +106,10 @@ cannot read what is in an account. `src/cloud.rs` is this computer's side:
   makes the linked accounts and the settings in `SETTINGS` the same as in the
   account, tells the other devices which Flatpaks are here, and installs those
   that were sent to this computer. Each of the three has a switch.
+- `splash-accounts --wait` (`splash-accounts-wait.service`, started by the first
+  sync) keeps one question open at the server, which answers when something
+  changes. So an app that is chosen on a phone is installed within seconds. One
+  that can't be installed is marked, and whoever sent it reads that.
 - The account remembers the apps, also after the computer is gone. An app that
   is installed goes in at once (`splash-accounts-sync.path` watches flatpak);
   one that is removed goes out, unless another device has it. After signing in

@@ -5,8 +5,9 @@
 use gtk::gio::prelude::*;
 use gtk::{gio, glib};
 use serde_json::json;
+use splash_account::sync::There;
 use splash_account::{Me, Session, Wrong};
-use splash_settings::cloud::{once, Cloud, Part};
+use splash_settings::cloud::{once, wait, Cloud, Part};
 use splash_settings::sys::{FakeSys, Out};
 use std::cell::RefCell;
 
@@ -113,8 +114,29 @@ fn two_computers() {
         let mut said = a.said.take();
         said.sort();
         assert_eq!(said, ["An App Could Not Be Installed: org.example.Gone was sent from Desktop. Try it in the Store.", "Two Is Installed: It was sent from Desktop."]);
+        // who sent it sees that it did not work
+        let has = |shelf: Vec<splash_account::sync::Shelf>, app: &str| shelf.iter().find(|s| s.device.name == "Laptop").unwrap().has(app);
+        assert_eq!(has(sb.shelves().await.unwrap(), "org.example.Gone"), There::Failed);
+        assert_eq!(has(sb.shelves().await.unwrap(), "org.example.Two"), There::No);
+        // it hears at once that one is sent, and starts the sync; again when that was busy
+        const START: &str = "systemctl --user start splash-accounts-sync.service";
+        a.sys.on(START, Out::ok(""));
+        let mut since = sa.items(0).await.unwrap().0;
+        let started = std::time::Instant::now();
+        let send = glib::spawn_future_local({ let (sb, id) = (sb.clone(), shelf.device.id); async move {
+            glib::timeout_future(std::time::Duration::from_millis(300)).await;
+            sb.send_app("org.example.Three", id, "Phone").await.unwrap();
+        } });
+        assert_eq!(wait(&a.cloud, &a.sys, &mut since).await, Ok(true));
+        send.await.unwrap();
+        assert!(started.elapsed().as_secs() < 10);
+        assert_eq!(a.sys.calls.borrow().iter().filter(|c| *c == START).count(), 2);
+        assert_eq!(since, sa.items(0).await.unwrap().0);
+        let There::Waiting(s) = has(sb.shelves().await.unwrap(), "org.example.Three") else { panic!("nothing installed it") };
+        sb.received(&s).await.unwrap();
         // not from a computer that does not want it
         a.cloud.set_syncs(Part::Apps, false).unwrap();
+        assert_eq!(wait(&a.cloud, &a.sys, &mut since).await, Ok(false));
         a.sync().await.unwrap();
         assert!(sb.shelves().await.unwrap().iter().all(|s| s.device.name != "Laptop"));
 
