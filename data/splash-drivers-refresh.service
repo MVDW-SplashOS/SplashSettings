@@ -1,0 +1,11 @@
+[Unit]
+Description=Fetches the list of drivers that can be installed
+RequiresMountsFor=/var/lib/splashos
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/splash-drivers refresh
+Slice=background.slice
+# no connection yet
+Restart=on-failure
+RestartSec=5min

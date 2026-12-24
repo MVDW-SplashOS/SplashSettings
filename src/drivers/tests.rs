@@ -248,3 +248,17 @@ fn about() {
     assert_eq!(k.model().about("ahci"), About { description: "AHCI: SATA driver".into(), version: "3.0".into(), license: "GPL".into(), builtin: true });
     assert_eq!(k.model().about("x"), About::default());
 }
+
+/// The kernel has no driver for smart card readers, and needs none.
+#[test]
+fn card_readers() {
+    let k = Kernel::new("cards");
+    fixture::usb(&k.root, "1-9", ("08e6", "4433"), ["Gemalto", "SmartCard Reader", "1"], &[("0b", "00", "00")]);
+    let _ = std::fs::remove_file(k.root.join("sys/bus/usb/devices/1-9:1.0/driver"));
+    let get = || k.model().driven().into_iter().find(|d| d.device.key.starts_with("usb:08e6")).unwrap();
+    assert_eq!(get().problem, Some(Problem::NoDriver));
+    fixture::put(&k.root, "usr/lib/pcsc/drivers/ifd-ccid.bundle/Contents", &[("Info.plist", "")]);
+    let d = get();
+    assert_eq!((d.problem, d.module.as_str()), (None, CARD_READERS));
+    assert_eq!(k.model().about(CARD_READERS).description, "Smart card readers");
+}

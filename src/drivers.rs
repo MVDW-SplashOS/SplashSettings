@@ -14,6 +14,10 @@ pub const AUTOMATIC: &str = "automatic";
 /// Which driver takes Intel's sound is decided in this module, by a
 /// parameter that can only be given when it is loaded.
 const INTEL_SOUND: &str = "snd_intel_dspcfg";
+/// Smart card readers: the kernel has no driver for them. The service pcscd
+/// (pcsc-lite) talks to them, with this driver.
+pub const CARD_READERS: &str = "ccid";
+const CARD_READERS_AT: &str = "usr/lib/pcsc/drivers/ifd-ccid.bundle/Contents/Info.plist";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
@@ -125,7 +129,11 @@ impl Devices<'_> {
     }
 
     fn look(&self, device: Device, missing: &[(String, String)], choices: &[(String, String)]) -> Driven {
-        let (fits, module) = (self.fits(&device), self.module(&device));
+        let (fits, mut module) = (self.fits(&device), self.module(&device));
+        let by_service = device.driver.is_empty() && device.key.starts_with("usb:") && device.nodes.iter().any(|n| hex(&n.join("bInterfaceClass")) == 0x0b) && self.at(CARD_READERS_AT).exists();
+        if by_service {
+            module = CARD_READERS.into();
+        }
         let chosen = choices.iter().find(|(k, _)| *k == device.key).map(|(_, m)| m.clone());
         let files: Vec<String> = missing
             .iter()
@@ -145,6 +153,7 @@ impl Devices<'_> {
         let problem = match () {
             // the input itself has no driver, what it is connected to has
             _ if !device.enabled || device.key.starts_with("input:") => None,
+            _ if by_service => None,
             _ if !works && !files.is_empty() => Some(Problem::Firmware(files)),
             _ if device.driver.is_empty() && fits.is_empty() => Some(Problem::NoDriver),
             _ if device.driver.is_empty() => Some(Problem::NotStarted),
@@ -160,6 +169,9 @@ impl Devices<'_> {
     }
 
     pub fn about(&self, module: &str) -> About {
+        if module == CARD_READERS {
+            return About { description: "Smart card readers".into(), version: String::new(), license: "LGPL".into(), builtin: false };
+        }
         let out = self.sys.run("modinfo", &["--", module]).stdout;
         let get = |key: &str| out.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).unwrap_or("").trim().to_string();
         About { description: get("description"), version: get("version"), license: get("license"), builtin: get("filename") == "(builtin)" }

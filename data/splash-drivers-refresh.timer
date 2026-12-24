@@ -1,0 +1,10 @@
+[Unit]
+Description=Fetches the list of drivers now and then
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=1d
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

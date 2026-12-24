@@ -1,0 +1,6 @@
+[Unit]
+Description=Looks for drivers after logging in
+ConditionUser=!@system
+
+[Timer]
+OnStartupSec=30s

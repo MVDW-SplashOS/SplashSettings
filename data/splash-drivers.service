@@ -1,0 +1,14 @@
+[Unit]
+Description=Drivers that were installed in Settings
+RequiresMountsFor=/var/lib/splashos
+After=systemd-udev-trigger.service local-fs.target
+Before=greetd.service display-manager.service
+ConditionDirectoryNotEmpty=/var/lib/splashos/drivers
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/splash-drivers apply
+
+[Install]
+WantedBy=multi-user.target

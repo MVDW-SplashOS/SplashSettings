@@ -180,7 +180,7 @@ fn world(name: &str) -> World {
     let advanced = splash_settings::advanced::Advanced::load(&tmp.path("home/settings.json"));
     // everything, for the pages; "simple" is the other view
     advanced.set(true);
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, udisks: disk_call, advanced, devices: vec!["devices".into()], registry: vec!["registry".into()], users: vec!["users".into()], root: tmp.path("root") });
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, udisks: disk_call, advanced, devices: vec!["devices".into()], drivers: vec!["drivers".into()], registry: vec!["registry".into()], users: vec!["users".into()], root: tmp.path("root") });
     World { sys, slow, cfg, tmp, actions, desktop, udisks }
 }
 
@@ -632,6 +632,82 @@ fn devices(app: &adw::Application) {
     let before = d.rows.borrow().len();
     fixture::usb(&w.cfg.root, "1-5", ("04b8", "0005"), ["EPSON", "Printer", "1"], &[("07", "01", "02")]);
     spin("noticed", || d.rows.borrow().len() == before + 1);
+    win.window.close();
+}
+
+/// Drivers that can be installed (src/extra.rs), on the Devices page.
+fn extra_drivers(app: &adw::Application) {
+    use splash_settings::extra::State;
+    let w = world("extra");
+    let root = w.cfg.root.clone();
+    fixture::computer(&root);
+    w.sys.on("udevadm info --export-db", Out::ok(fixture::UDEV));
+    let win = open(app, &w, "devices");
+    let d = win.panel("devices").get::<Devices>();
+    assert!(!d.extra.group.is_visible(), "nothing to offer");
+
+    // the graphics card has one, and the Wi-Fi stick that has none
+    let file = |name: &str| format!(r#"{{"url":"https://x.org/{name}","name":"{name}","sha256":"{}","size":549000000}}"#, "a".repeat(64));
+    let one = |name: &str, title: &str, version: &str, bus: &str, vendor: &str| {
+        format!(r#"{{"name":"{name}","title":"{title}","maker":"Maker & Co","about":"Faster <graphics>","version":"{version}","license":{{"name":"The License","url":"https://x.org/l"}},"fits":[{{"bus":"{bus}","vendor":"{vendor}"}}],"modules":["m"],"instead":[],"restart":true,"space":1,"recipe":{},"downloads":[{}]}}"#, file("r"), file("d"))
+    };
+    let list = |version: &str| format!(r#"{{"format":1,"made":1,"drivers":[{},{}]}}"#, one("card", "Graphics Driver", version, "pci", "10de"), one("wifi", "Wi-Fi Driver", version, "usb", "0bda"));
+    fixture::put(&root, "var/lib/splashos/drivers", &[("index.json", &list("1.0"))]);
+    spin("offered", || d.extra.group.is_visible());
+    let row = |name: &str| {
+        let rows = d.extra.rows.borrow();
+        let r = rows.iter().find(|r| r.offer.driver.name == name).unwrap_or_else(|| panic!("no {name}"));
+        (r.row.clone(), r.act.clone(), r.remove.clone())
+    };
+    let state = |name: &str| d.extra.rows.borrow().iter().find(|r| r.offer.driver.name == name).unwrap().offer.state.clone();
+    let (card, act, remove) = row("card");
+    assert_eq!((card.title().as_str(), card.subtitle().as_deref(), act.label().as_deref()), ("Graphics Driver", Some("Faster <graphics>"), Some("Install")));
+    assert!(!remove.is_visible());
+    (win.panel("devices").refresh)();
+    let stick = d.rows.borrow().iter().find(|r| r.driven.device.key.starts_with("usb:0bda")).unwrap().row.clone();
+    assert!(stick.subtitle().unwrap().contains("additional driver"));
+    assert_eq!(d.summary.subtitle().as_deref(), Some("A driver can be installed"));
+
+    // the license first; cancelled
+    act.emit_clicked();
+    let ask = d.extra.confirm.borrow().clone().expect("asks");
+    assert!(ask.body().contains("license") && ask.body().contains("Maker & Co") && ask.body().contains("restart") && ask.extra_child().is_some());
+    ask.emit_by_name::<()>("response", &[&"cancel"]);
+    settle();
+    assert!(!w.slow.ran("drivers"));
+
+    // agreed; how far it is comes from the helper's file
+    act.emit_clicked();
+    let ask = d.extra.confirm.borrow().clone().expect("asks");
+    ask.emit_by_name::<()>("response", &[&"yes"]);
+    assert!(w.slow.ran("drivers install card"));
+    assert!(matches!(state("card"), State::Busy(..)) && !act.is_visible() && !row("wifi").1.is_sensitive(), "one at a time");
+    spin("done", || row("wifi").1.is_sensitive());
+    fixture::put(&root, "proc/77", &[("x", "")]);
+    fixture::put(&root, "run/splashos/drivers", &[("card.json", r#"{"pid":77,"step":"Downloading…","part":0.5}"#)]);
+    spin("progress", || card.subtitle().as_deref() == Some("Downloading…"));
+
+    // installed: a restart
+    std::fs::remove_file(root.join("run/splashos/drivers/card.json")).unwrap();
+    fixture::put(&root, "var/lib/splashos/drivers/card.new", &[("driver.json", &one("card", "Graphics Driver", "1.0", "pci", "10de"))]);
+    spin("installed", || act.label().as_deref() == Some("Restart") && act.is_visible());
+    act.emit_clicked();
+    assert!(w.slow.ran("reboot now"));
+
+    // at work, with a newer version
+    std::fs::rename(root.join("var/lib/splashos/drivers/card.new"), root.join("var/lib/splashos/drivers/card")).unwrap();
+    fixture::put(&root, "run/splashos/drivers", &[("card.on", "1.0")]);
+    spin("works", || card.subtitle().as_deref() == Some("Installed, version 1.0"));
+    fixture::put(&root, "var/lib/splashos/drivers", &[("index.json", &list("2.0"))]);
+    spin("update", || act.label().as_deref() == Some("Update") && act.is_visible());
+
+    // away
+    remove.emit_clicked();
+    let ask = d.extra.confirm.borrow().clone().expect("asks");
+    w.slow.once("drivers remove card", Out::fail("It is in use\n"));
+    ask.emit_by_name::<()>("response", &[&"yes"]);
+    assert!(w.slow.ran("drivers remove card"));
+    spin("refused", || remove.is_visible() && remove.is_sensitive());
     win.window.close();
 }
 
@@ -3090,12 +3166,13 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 37] = [
+        let scenarios: [(&str, Scenario); 38] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
             ("displays", displays),
             ("devices", devices),
+            ("extra drivers", extra_drivers),
             ("drivers", drivers),
             ("disks", disks),
             ("storage", storage),

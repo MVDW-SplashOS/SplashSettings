@@ -8,6 +8,7 @@ pub mod devices;
 pub mod disks;
 pub mod displays;
 pub mod drivers;
+pub mod extra;
 pub mod helper;
 pub mod input;
 pub mod keep;

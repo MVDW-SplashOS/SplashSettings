@@ -1,0 +1,6 @@
+[Unit]
+Description=Looks for drivers when their list has changed
+ConditionUser=!@system
+
+[Path]
+PathChanged=/var/lib/splashos/drivers

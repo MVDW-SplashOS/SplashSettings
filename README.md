@@ -192,6 +192,30 @@ Graphics cards and disk controllers keep their driver: the screen and the
 system depend on them. `splashos.devices=all` ignores the choices too.
 `splash-devices restart KEY` stops a driver and starts it again.
 
+### Additional drivers
+
+Some drivers are not in the image: they are large, or their makers do not let
+others pass them on (NVIDIA, DisplayLink). The Devices page offers one when the
+hardware for it is here, and a notification tells about it once. The root
+helper `splash-drivers` (`src/extra.rs`) gets the list from
+`https://syspkg.splashos.com/drivers/`, which is made from `drivers/` in the
+`configuration` repository and signed (`data/drivers.pem`). The driver itself
+comes from its maker and is checked against the list.
+
+It lives in `/var/lib/splashos/drivers/NAME`, as `/usr` is new at every start.
+`splash-drivers.service` links it into the system at boot, and kernel modules
+are compiled on the computer: when it is installed, and by
+`splash-drivers-rebuild.service` after an update with another kernel. The device
+works with the driver of SplashOS meanwhile, and also when the driver does not
+start, or when the login screen did not appear twice. NVIDIA's takes the place
+of `nouveau`: `modprobe` asks `splash-drivers instead nouveau` first
+(`data/splashos-drivers.conf`). With `splashos.drivers=off` on the kernel command
+line none of them is used. `journalctl -u splash-drivers` and
+`/var/lib/splashos/drivers/NAME/build.log` say what went wrong.
+
+Smart card readers have no driver in the kernel. The service `pcscd` talks to
+them with the driver of the `ccid` package, and that counts as their driver.
+
 ## Storage
 
 The Storage page (`src/disks.rs`, `disks` for `splash-settings`) shows every
@@ -257,7 +281,7 @@ An image or patch can also be installed from a file.
 cargo build --release --offline     # crates are vendored (vendor/)
 ```
 
-It installs `splash-settings`, `splash-accounts`, `splash-users`, `splash-update` and `splash-devices`, plus the files in `data/`:
+It installs `splash-settings`, `splash-accounts`, `splash-users`, `splash-update`, `splash-devices` and `splash-drivers`, plus the files in `data/`:
 - the desktop entry and the D-Bus service files
 - the polkit actions for `splash-update`, `splash-devices` and `splash-users`
 - the service that puts the accounts back at boot

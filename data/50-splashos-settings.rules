@@ -10,6 +10,8 @@ polkit.addRule(function(action, subject) {
     case "com.splashos.update":
     // Devices: switch one on or off
     case "com.splashos.devices":
+    // ... and install a driver for one, from SplashOS' signed list
+    case "com.splashos.drivers":
     // Date & Time
     case "org.freedesktop.timedate1.set-timezone":
     case "org.freedesktop.timedate1.set-ntp":

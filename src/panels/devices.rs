@@ -5,7 +5,8 @@
 //! pkexec.
 
 use crate::devices::{Category, Devices as Model};
-use crate::drivers::{Driven, Problem, AUTOMATIC};
+use super::extra::ExtraDrivers;
+use crate::drivers::{Driven, Problem, AUTOMATIC, CARD_READERS};
 use crate::gui::{self, Config};
 use adw::prelude::*;
 use gtk::glib;
@@ -50,6 +51,7 @@ pub struct Devices {
     pub page: adw::NavigationPage,
     content: adw::PreferencesPage,
     pub summary: adw::ActionRow,
+    pub extra: Rc<ExtraDrivers>,
     sign: gtk::Image,
     pub groups: RefCell<Vec<adw::PreferencesGroup>>,
     pub rows: RefCell<Vec<Row>>,
@@ -84,6 +86,8 @@ impl Devices {
         let first = gui::group("", "");
         first.add(&summary);
         content.add(&first);
+        let extra = ExtraDrivers::new(cfg);
+        content.add(&extra.group);
         let page = gui::page("Devices", &content, None);
         let d = Rc::new_cyclic(|me| Devices {
             cfg: cfg.clone(),
@@ -91,6 +95,7 @@ impl Devices {
             page,
             content,
             summary,
+            extra,
             sign,
             groups: RefCell::default(),
             rows: RefCell::default(),
@@ -116,6 +121,9 @@ impl Devices {
         let me = d.me.clone();
         glib::timeout_add_seconds_local(LOOK, move || {
             let Some(d) = me.upgrade() else { return glib::ControlFlow::Break };
+            if d.page.is_mapped() {
+                d.extra.look();
+            }
             if d.page.is_mapped() && !d.busy.get() && d.plugged() != *d.plugged.borrow() {
                 d.refresh();
             }
@@ -137,6 +145,7 @@ impl Devices {
 
     pub fn refresh(&self) {
         *self.plugged.borrow_mut() = self.plugged();
+        self.extra.refresh();
         let advanced = self.cfg.advanced.on();
         // simple: what everybody knows, and what is off, to get it back.
         // Mainboards are full of parts without a driver that nobody misses
@@ -202,7 +211,8 @@ impl Devices {
             n => format!("{n} devices need attention"),
         });
         let lacks = devices.iter().any(|d| matches!(d.problem, Some(Problem::NoDriver | Problem::Firmware(_))));
-        self.summary.set_subtitle(if lacks { "A newer version of SplashOS may have what is missing" } else { "" });
+        let offered = devices.iter().any(|d| d.problem.is_some() && self.extra.offered(&d.device.ids));
+        self.summary.set_subtitle(if offered { "A driver can be installed" } else if lacks { "A newer version of SplashOS may have what is missing" } else { "" });
     }
 
     fn row(&self, d: &Driven, section: &'static str) -> Row {
@@ -244,6 +254,7 @@ impl Devices {
         r.row.set_title(&name);
         r.row.set_subtitle(&match (&r.driven.problem, &d.locked) {
             _ if !d.enabled => "Off".to_string(),
+            (Some(_), _) if self.extra.offered(&d.ids) => "Needs an additional driver".to_string(),
             (Some(p), _) => words(p),
             (_, Some(why)) => format!("Cannot be switched off: {}{}", why[..1].to_lowercase(), &why[1..]),
             _ if self.cfg.advanced.on() => {
@@ -342,7 +353,7 @@ impl Devices {
         let technical = gui::group("Technical Details", "");
         let about = self.model().about(&d.module);
         let files = if let Some(Problem::Firmware(f)) = &d.problem { f.join("\n") } else { String::new() };
-        let part = if d.module.is_empty() { "" } else if about.builtin { "In the kernel" } else { "Kernel module" };
+        let part = if d.module.is_empty() { "" } else if d.module == CARD_READERS { "System service (pcscd)" } else if about.builtin { "In the kernel" } else { "Kernel module" };
         let details = [
             ("Manufacturer", d.device.maker.as_str()),
             ("Kind", d.device.category.title()),

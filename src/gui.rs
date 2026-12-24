@@ -45,6 +45,8 @@ pub struct Config {
     pub advanced: crate::advanced::Advanced,
     /// the root helper of the Devices panel
     pub devices: Vec<String>,
+    /// what installs drivers, as root (pkexec splash-drivers)
+    pub drivers: Vec<String>,
     /// the program behind the Registry page
     pub registry: Vec<String>,
     /// the root helper for the accounts
@@ -94,6 +96,8 @@ impl Config {
     pub fn from_env(sys: Rc<dyn Sys>, spawn: Spawn) -> Config {
         let helper = words(&sys.env("SPLASH_SETTINGS_HELPER").unwrap_or_else(|| "pkexec /usr/bin/splash-update".into()));
         let devices = words(&sys.env("SPLASH_SETTINGS_DEVICES").unwrap_or_else(|| "pkexec /usr/bin/splash-devices".into()));
+        let root = sys.env("SPLASH_SETTINGS_ROOT").unwrap_or_else(|| "/".into()).into();
+        let drivers = words(&sys.env("SPLASH_SETTINGS_DRIVERS").unwrap_or_else(|| "pkexec /usr/bin/splash-drivers".into()));
         let users = words(&sys.env("SPLASH_SETTINGS_USERS").unwrap_or_else(|| "pkexec /usr/bin/splash-users".into()));
         let registry = words(&sys.env("SPLASH_SETTINGS_REGISTRY").unwrap_or_else(|| "registry".into()));
         let curl = sys.env("SPLASH_SETTINGS_CURL").unwrap_or_else(|| "curl".into());
@@ -105,7 +109,7 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
         let advanced = crate::advanced::Advanced::from_sys(&*sys);
-        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), udisks: crate::disks::real(), advanced, devices, registry, users, root: "/".into() }
+        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), udisks: crate::disks::real(), advanced, devices, drivers, registry, users, root }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {

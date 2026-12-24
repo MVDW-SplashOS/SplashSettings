@@ -1,0 +1,13 @@
+[Unit]
+Description=Prepares installed drivers for a new version of SplashOS
+After=splash-drivers.service greetd.service
+ConditionDirectoryNotEmpty=/var/lib/splashos/drivers
+
+[Service]
+ExecStart=/usr/bin/splash-drivers rebuild
+Slice=background.slice
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=graphical.target

@@ -22,6 +22,10 @@ name = "splash-devices"
 path = "src/bin/splash-devices.rs"
 
 [[bin]]
+name = "splash-drivers"
+path = "src/bin/splash-drivers.rs"
+
+[[bin]]
 name = "splash-accounts"
 path = "src/bin/splash-accounts.rs"
 

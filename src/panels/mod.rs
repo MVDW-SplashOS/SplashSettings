@@ -13,6 +13,7 @@ pub mod datetime;
 pub mod defaults;
 pub mod devices;
 pub mod disks;
+pub mod extra;
 pub mod keyboard;
 pub mod keys;
 pub mod mouse;
