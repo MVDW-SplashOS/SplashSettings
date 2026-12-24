@@ -340,6 +340,8 @@ impl<'a> Users<'a> {
         }
         let args = ["-r", name];
         self.tool("userdel", &args[usize::from(!files)..])?;
+        // the next one with this name is somebody else
+        let _ = std::fs::remove_dir_all(self.root.join("var/lib/fprint").join(name));
         if autologin(&self.etc("greetd/config.toml")?).as_deref() == Some(name) {
             self.set_autologin(None)?;
         }

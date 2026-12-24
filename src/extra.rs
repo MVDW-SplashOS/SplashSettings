@@ -9,7 +9,10 @@
 //! splash-drivers rebuild        compile what is missing for this kernel
 //! splash-drivers instead MODULE at boot, by modprobe: is another driver
 //!                               used instead of the kernel's MODULE?
+//! splash-drivers auto on|off    install what fits without being asked
+//! splash-drivers detect         do that now, when it is on
 //! splash-drivers notify         as a user: tell about a driver that fits
+//! splash-drivers follow         as a user: tell how an installation goes
 //!
 //! The list (`drivers/index.json`, made from `drivers/` in the configuration
 //! repository) is signed: what comes from it is run as root. It has the
@@ -26,17 +29,28 @@
 use crate::devices::{read, R};
 use crate::sys::Sys;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub const USAGE: &str = "usage: splash-drivers refresh | install NAME | remove NAME | apply | rebuild | instead MODULE | notify";
+pub const USAGE: &str = "usage: splash-drivers refresh | install NAME | remove NAME | apply | rebuild | instead MODULE | auto on|off | detect | notify | follow";
 /// below /var: kept on the data partition
 pub const STORE: &str = "var/lib/splashos/drivers";
 /// what is going on, for Settings; gone after a restart
 pub const RUN: &str = "run/splashos/drivers";
+/// comes with SplashOS: the list and the recipes of its release, for a
+/// computer that has no connection without a driver
+const SHIPPED: &str = "usr/share/splashos/drivers";
 const URL: &str = "https://syspkg.splashos.com/drivers";
+/// in STORE. AUTO: fitting drivers are installed without a question, and
+/// their licenses were agreed to. KEPT_OUT: the drivers somebody removed, or
+/// that could not be installed (`name version kernel`)
+const AUTO: &str = "automatic";
+const KEPT_OUT: &str = "kept-out";
+/// in what `fetch` says: worth another try later
+const NOT_FETCHED: &str = "could not be downloaded.";
 const ALL_OFF: &str = "splashos.drivers=off";
 /// The private half is a secret of the configuration repository.
 const KEY: &str = include_str!("../data/drivers.pem");
@@ -170,6 +184,8 @@ impl Offer {
 pub struct Extras<'a> {
     sys: &'a dyn Sys,
     root: PathBuf,
+    /// nobody is looking: `follow` tells about it
+    unasked: Cell<bool>,
 }
 
 fn dirs(dir: &Path) -> Vec<PathBuf> {
@@ -198,7 +214,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 impl<'a> Extras<'a> {
     pub fn new(sys: &'a dyn Sys, root: &Path) -> Extras<'a> {
-        Extras { sys, root: root.into() }
+        Extras { sys, root: root.into(), unasked: Cell::new(false) }
     }
 
     fn at(&self, path: &str) -> PathBuf {
@@ -232,8 +248,12 @@ impl<'a> Extras<'a> {
         found
     }
 
+    fn index(&self) -> String {
+        std::fs::read_to_string(self.store("index.json")).or_else(|_| std::fs::read_to_string(self.at(SHIPPED).join("index.json"))).unwrap_or_default()
+    }
+
     fn known(&self) -> Vec<Extra> {
-        list(&std::fs::read_to_string(self.store("index.json")).unwrap_or_default())
+        list(&self.index())
     }
 
     /// The names of what is installed.
@@ -280,8 +300,31 @@ impl<'a> Extras<'a> {
 
     // ---- the list ----------------------------------------------------------
 
+    fn is_right(&self, f: &File, path: &str) -> bool {
+        self.sys.run("sha256sum", &["--", path]).stdout.split_whitespace().next() == Some(&f.sha256)
+    }
+
+    /// A file that is here already: a recipe that came with SplashOS, or what
+    /// somebody has put on a USB stick (or in Downloads) for a computer
+    /// without a connection. It is known by its size and its checksum.
+    fn have(&self, f: &File, to: &str) -> bool {
+        if f.sha256.is_empty() {
+            return false;
+        }
+        let mut places: Vec<PathBuf> = f.url.strip_prefix(URL).map(|p| self.at(SHIPPED).join(p.trim_start_matches('/'))).into_iter().collect();
+        let sticks = dirs(&self.at("run/media")).into_iter().flat_map(|user| dirs(&user));
+        let homes = dirs(&self.at("home")).into_iter().map(|h| h.join("Downloads"));
+        places.extend(sticks.chain(homes).flat_map(|d| dirs(&d)));
+        // a link or a pipe of somebody is not followed; the sum is of the copy
+        let size = |p: &Path| p.symlink_metadata().ok().filter(|m| m.is_file()).map(|m| m.len());
+        places.iter().any(|p| size(p) == Some(f.size) && copy(p, Path::new(to), f.size) && self.is_right(f, to))
+    }
+
     fn fetch(&self, f: &File, to: &Path) -> R<()> {
         let to = to.to_string_lossy();
+        if self.have(f, &to) {
+            return Ok(());
+        }
         let size = f.size.to_string();
         // the size: a page of the maker instead of the file is not kept
         let limit = if f.size > 0 { size.as_str() } else { "4000000" };
@@ -289,15 +332,18 @@ impl<'a> Extras<'a> {
         if !out.ok {
             // "curl: (6) Could not resolve host: x.org"
             let why = out.stderr.trim().lines().last().unwrap_or("").to_string();
-            let why = if why.contains("resolve host") { "There is no connection to the internet" } else { why.split_once(") ").map_or(why.as_str(), |w| w.1) };
-            return Err(format!("{} could not be downloaded. {why}", f.name).trim_end().into());
+            let _ = std::fs::remove_file(&*to);
+            // the lists are asked for by a timer: nobody has to do something
+            let why = match why.contains("resolve host") {
+                true if f.sha256.is_empty() => "There is no connection to the internet".to_string(),
+                true => format!("There is no connection to the internet. Use a cable or a phone on USB, or download this on another computer and connect it on a USB stick: {}", f.url),
+                false => why.split_once(") ").map_or(why.clone(), |w| w.1.to_string()),
+            };
+            return Err(format!("{} {NOT_FETCHED} {why}", f.name).trim_end().into());
         }
-        if !f.sha256.is_empty() {
-            let sum = self.sys.run("sha256sum", &["--", &to]);
-            if sum.stdout.split_whitespace().next() != Some(&f.sha256) {
-                let _ = std::fs::remove_file(&*to);
-                return Err(format!("{} is not the file it should be; it was not used", f.name));
-            }
+        if !f.sha256.is_empty() && !self.is_right(f, &to) {
+            let _ = std::fs::remove_file(&*to);
+            return Err(format!("{} is not the file it should be; it was not used", f.name));
         }
         Ok(())
     }
@@ -336,7 +382,8 @@ impl<'a> Extras<'a> {
 
     // ---- installing --------------------------------------------------------
 
-    fn status(&self, name: &str, v: Value) {
+    fn status(&self, name: &str, mut v: Value) {
+        v["unasked"] = self.unasked.get().into();
         let dir = self.at(RUN);
         let _ = std::fs::create_dir_all(&dir);
         let tmp = dir.join(format!("{name}.tmp"));
@@ -351,13 +398,13 @@ impl<'a> Extras<'a> {
 
     /// `f`, and in the status how far it is.
     fn follow<T>(&self, name: &str, step: &str, part: impl Fn() -> f64 + Sync, f: impl FnOnce() -> T) -> T {
-        let (done, dir) = (AtomicBool::new(false), self.at(RUN));
+        let (done, dir, unasked) = (AtomicBool::new(false), self.at(RUN), self.unasked.get());
         let _ = std::fs::create_dir_all(&dir);
         std::thread::scope(|s| {
             s.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     // the same as `step`: `self` stays in its thread
-                    let v = json!({ "pid": std::process::id(), "step": step, "part": part().clamp(0.0, 1.0) });
+                    let v = json!({ "pid": std::process::id(), "step": step, "part": part().clamp(0.0, 1.0), "unasked": unasked });
                     let tmp = dir.join(format!("{name}.tmp"));
                     if std::fs::write(&tmp, v.to_string()).is_ok() {
                         let _ = std::fs::rename(&tmp, dir.join(format!("{name}.json")));
@@ -429,6 +476,7 @@ impl<'a> Extras<'a> {
     pub fn install(&self, name: &str) -> R<()> {
         self.step(name, "Looking for the driver…", None);
         let new = self.store(&format!("{name}.new"));
+        self.keep_out(name, None);
         let done = self.install_to(name, &new);
         match &done {
             Ok(()) => {
@@ -448,7 +496,7 @@ impl<'a> Extras<'a> {
         // without a connection the list that is here may do, and else the
         // download says what is wrong
         let fresh = self.refresh();
-        let raw = std::fs::read_to_string(self.store("index.json")).unwrap_or_default();
+        let raw = self.index();
         let e = match list(&raw).into_iter().find(|e| e.name == name) {
             Some(e) => e,
             None => return Err(fresh.err().unwrap_or_else(|| format!("There is no driver {name}"))),
@@ -509,7 +557,66 @@ impl<'a> Extras<'a> {
         std::fs::rename(&new, &dir).map_err(say)
     }
 
+    /// Not again by itself; `why`: None forgets that.
+    fn keep_out(&self, name: &str, why: Option<&str>) {
+        let file = self.store(KEPT_OUT);
+        let old = std::fs::read_to_string(&file).unwrap_or_default();
+        let others = old.lines().filter(|l| l.split(' ').next() != Some(name)).map(String::from);
+        let new: String = others.chain(why.map(|w| format!("{name} {w}").trim_end().to_string())).map(|l| l + "\n").collect();
+        if new != old {
+            let _ = std::fs::write(&file, new);
+        }
+    }
+
+    pub fn automatic(&self) -> bool {
+        self.store(AUTO).exists()
+    }
+
+    pub fn set_automatic(&self, on: bool) -> R<()> {
+        let file = self.store(AUTO);
+        if !on {
+            return if file.exists() { std::fs::remove_file(&file).map_err(say) } else { Ok(()) };
+        }
+        std::fs::create_dir_all(self.at(STORE)).and_then(|_| std::fs::write(&file, "")).map_err(say)?;
+        self.sys.run("systemctl", &["start", "--no-block", "splash-drivers-auto.service"]);
+        Ok(())
+    }
+
+    /// Install and update what fits, when that was switched on. What does not
+    /// work is tried again with another version, or another kernel.
+    pub fn detect(&self) -> R<()> {
+        if !self.automatic() || self.off() {
+            return Ok(());
+        }
+        self.unasked.set(true);
+        // 1, 3: NetworkManager knows or guesses that it costs money
+        let metered = || self.sys.run("busctl", &["get-property", "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager", "Metered"]).stdout;
+        let (kernel, mut failed) = (self.kernel(), Vec::new());
+        for o in self.offers() {
+            let (name, tried) = (&o.driver.name, format!("{} {kernel}", o.driver.version));
+            let kept = std::fs::read_to_string(self.store(KEPT_OUT)).unwrap_or_default();
+            let out = kept.lines().any(|l| l == name || l == format!("{name} {tried}"));
+            let wanted = match &o.state {
+                State::Offered => true,
+                State::Works => o.update(),
+                State::Failed(why) => o.installed.is_none() && why.contains(NOT_FETCHED),
+                _ => false,
+            };
+            if out || !wanted || o.ids.is_empty() || (o.driver.size() > 20_000_000 && matches!(metered().trim(), "u 1" | "u 3")) {
+                continue;
+            }
+            if let Err(why) = self.install(name) {
+                if !why.contains(NOT_FETCHED) {
+                    self.keep_out(name, Some(&tried));
+                }
+                failed.push(format!("{}: {why}", o.driver.title));
+            }
+        }
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
+    }
+
     pub fn remove(&self, name: &str) -> R<()> {
+        self.keep_out(name, Some(""));
         let _ = std::fs::remove_file(self.at(RUN).join(format!("{name}.json")));
         let (new, dir) = (self.store(&format!("{name}.new")), self.store(name));
         let _ = std::fs::remove_dir_all(&new);
@@ -731,26 +838,95 @@ impl<'a> Extras<'a> {
 
     // ---- telling about it --------------------------------------------------
 
+    /// A line that was not in the file `told` yet. (First that, then telling:
+    /// a second one of these must not tell as well.)
+    fn first(&self, told: &Path, line: &str) -> R<bool> {
+        if std::fs::read_to_string(told).unwrap_or_default().lines().any(|l| l == line) {
+            return Ok(false);
+        }
+        std::fs::create_dir_all(told.parent().ok_or("no directory")?).map_err(say)?;
+        let mut f = std::fs::OpenOptions::new().append(true).create(true).open(told).map_err(say)?;
+        writeln!(f, "{line}").map_err(say)?;
+        Ok(true)
+    }
+
+    /// A notification that opens the Devices page.
+    fn tell(&self, title: &str, body: &str) {
+        let out = self.sys.run("timeout", &["120", "notify-send", "-a", "Settings", "-i", "com.splashos.Settings", "-h", "string:desktop-entry:com.splashos.Settings", "-A", "default=Show", title, body]);
+        if out.stdout.trim() == "default" {
+            self.sys.run("gdbus", &["call", "--session", "--dest", "com.splashos.Settings", "--object-path", "/com/splashos/Settings", "--method", "org.gtk.Actions.Activate", "show-panel", "[<'devices'>]", "{}"]);
+        }
+    }
+
     /// As a user: a driver that fits and is not installed, once.
     pub fn notify(&self, told: &Path) -> R<()> {
-        let before = std::fs::read_to_string(told).unwrap_or_default();
+        // else it is installed instead, and `follow` tells about that
+        if self.automatic() {
+            return Ok(());
+        }
         for o in self.offers() {
-            let line = format!("{} {}", o.driver.name, o.ids.join(" "));
-            if o.state != State::Offered || before.lines().any(|l| l == line) {
-                continue;
-            }
-            // first: a second one of these must not ask as well
-            std::fs::create_dir_all(told.parent().ok_or("no directory")?).map_err(say)?;
-            let mut f = std::fs::OpenOptions::new().append(true).create(true).open(told).map_err(say)?;
-            writeln!(f, "{line}").map_err(say)?;
-            let body = format!("{} is available for a device of this computer.", o.driver.title);
-            let out = self.sys.run("notify-send", &["-a", "Settings", "-i", "com.splashos.Settings", "-h", "string:desktop-entry:com.splashos.Settings", "-A", "default=Show", "Driver Available", &body]);
-            if out.stdout.trim() == "default" {
-                self.sys.run("gdbus", &["call", "--session", "--dest", "com.splashos.Settings", "--object-path", "/com/splashos/Settings", "--method", "org.gtk.Actions.Activate", "show-panel", "[<'devices'>]", "{}"]);
+            if o.state == State::Offered && self.first(told, &format!("{} {}", o.driver.name, o.ids.join(" ")))? {
+                self.tell("Driver Available", &format!("{} is available for a device of this computer.", o.driver.title));
             }
         }
         Ok(())
     }
+
+    /// As a user: what is installed by itself, from the beginning to the end.
+    /// (Somebody who installs one in Settings sees it there.)
+    pub fn watch(&self, told: &Path) -> R<()> {
+        let unasked = |name: &str| {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(self.at(RUN).join(format!("{name}.json"))).unwrap_or_default()).unwrap_or_default();
+            v["unasked"] == true
+        };
+        let mut going: Vec<String> = Vec::new();
+        loop {
+            let offers = self.offers();
+            for o in &offers {
+                let (name, title) = (&o.driver.name, &o.driver.title);
+                let known = going.iter().position(|g| g == name);
+                match &o.state {
+                    State::Busy(..) if known.is_none() && unasked(name) => {
+                        going.push(name.clone());
+                        // without a button: it does not wait for an answer
+                        self.sys.run("notify-send", &["-a", "Settings", "-i", "com.splashos.Settings", "-h", "string:desktop-entry:com.splashos.Settings", "Getting a Driver", &format!("{title} is being downloaded and installed for a device of this computer.")]);
+                    }
+                    State::Busy(..) => {}
+                    // also one that failed before anybody could look
+                    State::Failed(why) if known.is_some() || unasked(name) => {
+                        going.retain(|g| g != name);
+                        if self.first(told, &format!("failed {name} {} {}", o.driver.version, self.kernel()))? {
+                            self.tell("Driver Not Installed", &format!("{title}: {}", why.chars().take(200).collect::<String>()));
+                        }
+                    }
+                    state if known.is_some() => {
+                        going.retain(|g| g != name);
+                        match state {
+                            State::Restart => self.tell("Restart to Use the Driver", &format!("{title} is installed. It is used after a restart.")),
+                            State::Works => self.tell("Driver Installed", &format!("{title} is ready.")),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            going.retain(|g| offers.iter().any(|o| o.driver.name == *g));
+            // the next one may follow at once
+            if going.is_empty() && !self.offers().iter().any(|o| matches!(o.state, State::Busy(..))) {
+                return Ok(());
+            }
+            self.sys.run("sleep", &["1"]);
+        }
+    }
+}
+
+/// `size` bytes of a file of somebody.
+fn copy(from: &Path, to: &Path, size: u64) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NOFOLLOW | O_NONBLOCK: it may have become something else
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(from);
+    let done = file.and_then(|f| std::io::copy(&mut std::io::Read::take(f, size), &mut std::fs::File::create(to)?));
+    done.is_ok_and(|n| n == size)
 }
 
 fn now() -> u64 {
@@ -767,9 +943,14 @@ pub fn run(x: &Extras, args: &[String], err: &mut dyn Write) -> i32 {
         ["apply"] => x.apply(),
         ["rebuild"] => x.rebuild(),
         ["instead", module] => return i32::from(!x.instead(module)),
-        ["notify"] => {
+        ["auto", on @ ("on" | "off")] => x.set_automatic(on == "on"),
+        ["detect"] => x.detect(),
+        ["notify" | "follow"] => {
             let state = x.sys.env("XDG_STATE_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| Some(Path::new(&x.sys.env("HOME")?).join(".local/state")));
-            state.ok_or("HOME is not set".to_string()).and_then(|s| x.notify(&s.join("splashos/drivers-told")))
+            state.ok_or("HOME is not set".to_string()).and_then(|s| {
+                let told = s.join("splashos/drivers-told");
+                if args[0] == "notify" { x.notify(&told) } else { x.watch(&told) }
+            })
         }
         _ => {
             let _ = writeln!(err, "{USAGE}");

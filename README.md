@@ -195,12 +195,22 @@ system depend on them. `splashos.devices=all` ignores the choices too.
 ### Additional drivers
 
 Some drivers are not in the image: they are large, or their makers do not let
-others pass them on (NVIDIA, DisplayLink). The Devices page offers one when the
+others pass them on (NVIDIA, DisplayLink, Broadcom Wi-Fi, some HP printers,
+Xbox wireless adapters, Razer). The Devices page offers one when the
 hardware for it is here, and a notification tells about it once. The root
 helper `splash-drivers` (`src/extra.rs`) gets the list from
 `https://syspkg.splashos.com/drivers/`, which is made from `drivers/` in the
 `configuration` repository and signed (`data/drivers.pem`). The driver itself
-comes from its maker and is checked against the list.
+comes from its maker and is checked against the list. A copy of the list and the
+recipes is in the image (`data/drivers`), and a file of a driver that is on a USB
+stick or in Downloads is used, so a Wi-Fi card that needs a driver can get it
+without a connection.
+
+With "Install Automatically" on (the file `automatic` next to the drivers), `splash-drivers
+detect` installs and updates them without a question: when a device is plugged in
+and when the list was fetched. Large ones wait for a connection that is not
+metered, and one that was removed by hand stays away. `splash-drivers follow`
+tells in notifications how it goes.
 
 It lives in `/var/lib/splashos/drivers/NAME`, as `/usr` is new at every start.
 `splash-drivers.service` links it into the system at boot, and kernel modules
@@ -215,6 +225,14 @@ line none of them is used. `journalctl -u splash-drivers` and
 
 Smart card readers have no driver in the kernel. The service `pcscd` talks to
 them with the driver of the `ccid` package, and that counts as their driver.
+Fingerprint readers (`libfprint`) and scanners (`sane_backends`) work the same way.
+
+### Fingerprints
+
+With a reader, the Accounts page has a group to add and remove the fingers of who
+is logged in (`src/fingers.rs`, over D-Bus with `fprintd`, which keeps them in
+`/var/lib/fprint`). They log in at the login screen (`greetd-fingerprint` in the
+recipe of `greetd`); administrator questions still want the password.
 
 ## Storage
 

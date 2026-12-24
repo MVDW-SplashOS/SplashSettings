@@ -259,6 +259,21 @@ fn card_readers() {
     assert_eq!(get().problem, Some(Problem::NoDriver));
     fixture::put(&k.root, "usr/lib/pcsc/drivers/ifd-ccid.bundle/Contents", &[("Info.plist", "")]);
     let d = get();
-    assert_eq!((d.problem, d.module.as_str()), (None, CARD_READERS));
-    assert_eq!(k.model().about(CARD_READERS).description, "Smart card readers");
+    assert_eq!((d.problem, d.module.as_str()), (None, "ccid"));
+    assert_eq!(k.model().about("ccid").description, "Smart card readers");
+}
+
+/// ... nor for fingerprint readers and scanners: known by their numbers.
+#[test]
+fn fingerprints_and_scanners() {
+    let k = Kernel::new("prints");
+    for (port, ids) in [("1-9", ("27c6", "609c")), ("1-10", ("27c6", "0001")), ("1-11", ("04a9", "190e"))] {
+        fixture::usb(&k.root, port, ids, ["Maker", "Thing", port], &[("ff", "00", "00")]);
+    }
+    fixture::put(&k.root, "usr/lib/udev/hwdb.d", &[("60-autosuspend-libfprint-2.hwdb", "# Supported by libfprint driver goodixmoc\nusb:v27C6p609C*\n ID_AUTOSUSPEND=1\n\n# Known unsupported devices\nusb:v27C6p0001*\n")]);
+    fixture::put(&k.root, "usr/lib/udev/rules.d", &[("65-libsane.rules", "# Canon\nATTR{idVendor}==\"04a9\", ATTR{idProduct}==\"190e\", MODE=\"0664\", GROUP=\"scanner\", ENV{libsane_matched}=\"yes\"\n")]);
+    let all = k.model().driven();
+    let get = |key: &str| all.iter().find(|d| d.device.key.starts_with(key)).map(|d| (d.problem.clone(), d.module.as_str())).unwrap();
+    assert_eq!((get("usb:27c6:609c"), get("usb:04a9:190e")), ((None, "libfprint"), (None, "sane")));
+    assert_eq!(get("usb:27c6:0001"), (Some(Problem::NoDriver), ""));
 }

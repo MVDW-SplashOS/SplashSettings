@@ -1,0 +1,14 @@
+[Unit]
+Description=Installs drivers for the devices of this computer by itself
+RequiresMountsFor=/var/lib/splashos
+After=splash-drivers.service
+# switched on in Settings, Devices
+ConditionPathExists=/var/lib/splashos/drivers/automatic
+# a hub brings several devices at once
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/splash-drivers detect
+Slice=background.slice
+Nice=10

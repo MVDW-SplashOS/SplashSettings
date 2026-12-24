@@ -13,6 +13,9 @@ struct World {
     /// the first word of what fails, and what it says
     broken: RefCell<Vec<(&'static str, &'static str)>>,
     free: u64,
+    /// what happens while somebody waits for a second
+    #[allow(clippy::type_complexity)]
+    done: RefCell<Option<Box<dyn Fn(&Path)>>>,
 }
 
 impl World {
@@ -23,7 +26,7 @@ impl World {
         fixture::put(&root, "proc/sys/kernel", &[("osrelease", "7.3.11\n")]);
         fixture::put(&root, "proc/self", &[("mounts", "x /var ext4 rw 0 0\n")]);
         fixture::put(&root, "usr/lib", &[("libsplash.so", "ours")]);
-        let w = World { root, calls: RefCell::default(), broken: RefCell::default(), free: 9_000_000_000 };
+        let w = World { root, calls: RefCell::default(), broken: RefCell::default(), free: 9_000_000_000, done: RefCell::default() };
         w.serve("1.0", 100);
         w
     }
@@ -90,6 +93,11 @@ impl Sys for World {
                 let name = args.last().unwrap().split('?').next().unwrap().rsplit('/').next().unwrap();
                 let served = self.root.join("server").join(name);
                 std::fs::write(to, std::fs::read(served).unwrap_or(b"0123456789".to_vec())).unwrap();
+            }
+            "sleep" => {
+                if let Some(f) = self.done.take() {
+                    f(&self.root);
+                }
             }
             "sha256sum" => return Out::ok(&"a".repeat(64)),
             // a recipe: fills root/, compiles
@@ -269,7 +277,7 @@ fn refuses() {
 
     // no connection
     w.broken.borrow_mut().push(("curl", "curl: (6) Could not resolve host: x.org\n"));
-    assert_eq!(w.x().install("card").unwrap_err(), "recipe.tar.gz could not be downloaded. There is no connection to the internet");
+    assert_eq!(w.x().install("card").unwrap_err(), "recipe.tar.gz could not be downloaded. There is no connection to the internet. Use a cable or a phone on USB, or download this on another computer and connect it on a USB stick: https://x.org/recipe.tar.gz");
     w.broken.borrow_mut().clear();
 
     // the wrong file
@@ -300,10 +308,133 @@ fn tells_once() {
     w.x().refresh().unwrap();
     let args = ["notify".to_string()];
     assert_eq!(run(&w.x(), &args, &mut Vec::new()), 0);
-    assert!(w.ran("notify-send"));
+    assert!(w.ran("timeout 120 notify-send"));
     w.calls.borrow_mut().clear();
     run(&w.x(), &args, &mut Vec::new());
-    assert!(!w.ran("notify-send"));
+    assert!(!w.ran("timeout"));
+}
+
+/// Nobody is asked: what fits is installed, and updated.
+#[test]
+fn by_itself() {
+    let w = World::new("auto");
+    let installs = || w.calls.borrow().iter().filter(|c| c.starts_with("env") && c.ends_with("prepare")).count();
+    w.x().refresh().unwrap();
+    w.x().detect().unwrap();
+    assert_eq!(w.state("card"), State::Offered, "not switched on");
+    assert_eq!(run(&w.x(), &["auto".into(), "on".into()], &mut Vec::new()), 0);
+    assert!(w.x().automatic() && w.ran("systemctl start --no-block splash-drivers-auto.service"));
+
+    // no connection, then there is one
+    w.broken.borrow_mut().push(("curl", "curl: (6) Could not resolve host: x.org\n"));
+    assert!(w.x().detect().is_err());
+    w.broken.borrow_mut().clear();
+    w.x().detect().unwrap();
+    assert_eq!((w.state("card"), installs()), (State::Restart, 1));
+    w.restart();
+    w.serve("2.0", 200);
+    w.x().refresh().unwrap();
+    w.x().detect().unwrap();
+    w.x().detect().unwrap();
+    w.restart();
+    assert_eq!((w.offer("card").unwrap().installed.as_deref(), w.state("card")), (Some("2.0"), State::Works));
+
+    // what somebody removed stays away
+    w.x().remove("card").unwrap();
+    w.restart();
+    w.x().detect().unwrap();
+    assert_eq!((w.state("card"), installs()), (State::Offered, 0));
+    // until it is installed again
+    w.x().install("card").unwrap();
+    assert_eq!(std::fs::read_to_string(w.root.join(STORE).join(KEPT_OUT)).unwrap(), "");
+    w.x().remove("card").unwrap();
+
+    // one that does not work: once for a version and a kernel
+    fixture::usb(&w.root, "1-7", ("17e9", "6006"), ["DisplayLink", "Dock", "1"], &[("ff", "00", "00")]);
+    w.broken.borrow_mut().push(("splash-drivers/dock.new prepare", ""));
+    w.broken.borrow_mut().push(("dock.new prepare", ""));
+    assert!(w.x().detect().is_err());
+    w.restart();
+    w.broken.borrow_mut().clear();
+    w.x().detect().unwrap();
+    assert_eq!((w.state("dock"), installs()), (State::Offered, 0));
+    fixture::put(&w.root, "proc/sys/kernel", &[("osrelease", "7.4.0\n")]);
+    w.x().detect().unwrap();
+    assert_eq!(w.state("dock"), State::Works);
+
+    w.x().set_automatic(false).unwrap();
+    assert!(!w.x().automatic());
+}
+
+#[test]
+fn without_a_connection() {
+    let w = World::new("offline");
+    w.x().refresh().unwrap();
+    let list = std::fs::read_to_string(w.root.join(STORE).join("index.json")).unwrap();
+    std::fs::remove_dir_all(w.root.join(STORE)).unwrap();
+    // the recipe comes with SplashOS, the driver on a stick
+    fixture::put(&w.root, SHIPPED, &[("index.json", &list.replace("https://x.org/recipe.tar.gz", &format!("{URL}/card/recipe.tar.gz")))]);
+    fixture::put(&w.root, &format!("{SHIPPED}/card"), &[("recipe.tar.gz", "0123456789")]);
+    w.broken.borrow_mut().push(("curl", "curl: (6) Could not resolve host: x.org\n"));
+    assert_eq!(w.state("card"), State::Offered);
+    let why = w.x().install("card").unwrap_err();
+    assert!(why.starts_with("big.run could not") && why.ends_with("https://x.org/big.run"), "{why}");
+    fixture::put(&w.root, "run/media/me/STICK", &[("another name.run", "9876543210"), ("notes", "x")]);
+    w.x().install("card").unwrap();
+    assert_eq!(w.state("card"), State::Restart);
+
+    // a link of somebody is not followed
+    fixture::put(&w.root, "home/me/Downloads", &[]);
+    std::os::unix::fs::symlink(w.root.join("run/media/me/STICK/another name.run"), w.root.join("home/me/Downloads/x")).unwrap();
+    std::fs::remove_file(w.root.join("run/media/me/STICK/notes")).unwrap();
+    std::fs::rename(w.root.join("run/media/me/STICK"), w.root.join("stick")).unwrap();
+    assert!(w.x().install("card").is_err());
+}
+
+/// What is said while a driver is installed by itself.
+#[test]
+fn tells_how_it_goes() {
+    let w = World::new("follow");
+    let told = w.root.join("told");
+    let said = || w.calls.borrow().iter().filter(|c| c.contains("notify-send")).map(|c| c.split("com.splashos.Settings ").last().unwrap().to_string()).collect::<Vec<_>>();
+    w.x().refresh().unwrap();
+    w.x().watch(&told).unwrap();
+    assert!(said().is_empty());
+
+    fixture::put(&w.root, "proc/77", &[("x", "")]);
+    let status = |v: &str| fixture::put(&w.root, RUN, &[("card.json", v)]);
+    // somebody does it in Settings, and is told there
+    status(r#"{"pid":77,"step":"Downloading…","unasked":false}"#);
+    w.done.borrow_mut().replace(Box::new(|root: &Path| std::fs::remove_file(root.join(RUN).join("card.json")).unwrap()));
+    w.x().watch(&told).unwrap();
+    assert!(said().is_empty());
+    // by itself: at the beginning and at the end
+    status(r#"{"pid":77,"step":"Downloading…","unasked":true}"#);
+    w.done.borrow_mut().replace(Box::new(|root: &Path| {
+        std::fs::remove_file(root.join(RUN).join("card.json")).unwrap();
+        let list: Value = serde_json::from_str(&std::fs::read_to_string(root.join(STORE).join("index.json")).unwrap()).unwrap();
+        fixture::put(root, &format!("{STORE}/card.new"), &[("driver.json", &list["drivers"][0].to_string())]);
+    }));
+    w.x().watch(&told).unwrap();
+    let all = said();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all[0].starts_with("Getting a Driver A Driver is being") && all[1].contains("Restart to Use the Driver"), "{all:?}");
+
+    // one that failed, once
+    std::fs::remove_dir_all(w.root.join(STORE).join("card.new")).unwrap();
+    status(r#"{"failed":"No room","unasked":true}"#);
+    w.calls.borrow_mut().clear();
+    w.x().watch(&told).unwrap();
+    w.x().watch(&told).unwrap();
+    assert_eq!(said().len(), 1);
+    assert!(said()[0].ends_with("Driver Not Installed A Driver: No room"));
+
+    // nobody has to choose what is installed anyway
+    w.x().set_automatic(true).unwrap();
+    std::fs::remove_file(w.root.join(RUN).join("card.json")).unwrap();
+    w.calls.borrow_mut().clear();
+    w.x().notify(&told).unwrap();
+    assert!(said().is_empty());
 }
 
 /// The real tools: only what the key signed is taken.

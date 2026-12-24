@@ -17,6 +17,7 @@ use crate::cloud::{Cloud, Here, Part};
 use crate::gui::{self, ago, next, Config};
 use crate::online::{self, Account, Calendars, Company, YouTube, COMPANIES};
 use crate::panels::calendars;
+use crate::panels::fingers::Prints;
 use crate::panels::passwords::Managers;
 use crate::panels::users::People;
 use adw::prelude::*;
@@ -96,6 +97,7 @@ pub struct Accounts {
     pub page: adw::NavigationPage,
     pub splash: Option<Splash>,
     pub people: Rc<People>,
+    pub prints: Rc<Prints>,
     /// none without Passwords
     pub managers: Option<Rc<Managers>>,
     /// the YouTube session Media uses
@@ -197,6 +199,7 @@ impl Accounts {
     pub fn new(cfg: &Rc<Config>) -> Rc<Accounts> {
         let content = adw::PreferencesPage::new();
         let people = People::new(cfg);
+        let prints = Prints::new(cfg);
         let group = gui::group("Online Accounts", EXPLAIN);
         // (its place is after the accounts)
         let has_files = cfg.sys.which("rclone");
@@ -205,13 +208,13 @@ impl Accounts {
         group.add(&add);
         let page = gui::page("Accounts", &content, None);
         let store = Cloud::new(&*cfg.sys).store;
-        let a = Rc::new_cyclic(|me| Accounts { splash: Splash::new(cfg, me), cfg: cfg.clone(), me: me.clone(), page, people, managers: Managers::new(cfg), session: store.session(), store, group: group.clone(), online: RefCell::default(), add, detail: RefCell::default(), adding: RefCell::default(), watch: RefCell::default(), busy: Cell::new(false), syncing: Cell::new(false), again: Cell::new(false) });
+        let a = Rc::new_cyclic(|me| Accounts { splash: Splash::new(cfg, me), cfg: cfg.clone(), me: me.clone(), page, people, prints, managers: Managers::new(cfg), session: store.session(), store, group: group.clone(), online: RefCell::default(), add, detail: RefCell::default(), adding: RefCell::default(), watch: RefCell::default(), busy: Cell::new(false), syncing: Cell::new(false), again: Cell::new(false) });
         if let Some(s) = &a.splash {
             content.add(&s.account.who);
             content.add(&s.manage);
             a.connect_splash(s);
         }
-        for g in [&a.people.group, &a.people.login, &group] {
+        for g in [&a.people.group, &a.people.login, &a.prints.group, &group] {
             content.add(g);
         }
         if let Some(m) = &a.managers {
@@ -324,6 +327,7 @@ impl Accounts {
             s.refresh(self.syncing.get());
         }
         self.people.refresh();
+        self.prints.refresh();
         self.show_online();
         if let Some(m) = &self.managers {
             m.refresh();

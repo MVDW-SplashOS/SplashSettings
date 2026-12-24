@@ -2,7 +2,6 @@
 Description=Tells about a driver for a device of this computer
 # not for the login screen
 ConditionUser=!@system
-ConditionPathExists=/var/lib/splashos/drivers/index.json
 # a hub brings several devices at once
 StartLimitIntervalSec=0
 

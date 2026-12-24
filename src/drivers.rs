@@ -14,10 +14,15 @@ pub const AUTOMATIC: &str = "automatic";
 /// Which driver takes Intel's sound is decided in this module, by a
 /// parameter that can only be given when it is loaded.
 const INTEL_SOUND: &str = "snd_intel_dspcfg";
-/// Smart card readers: the kernel has no driver for them. The service pcscd
-/// (pcsc-lite) talks to them, with this driver.
-pub const CARD_READERS: &str = "ccid";
+/// USB devices the kernel has no driver for, and needs none: a service or a
+/// library talks to them. (its driver, for what, what runs it)
+pub const SERVICES: [(&str, &str, &str); 3] = [("ccid", "Smart card readers", "System service (pcscd)"), ("libfprint", "Fingerprint readers", "System service (fprintd)"), ("sane", "Scanners", "Apps that scan (SANE)")];
 const CARD_READERS_AT: &str = "usr/lib/pcsc/drivers/ifd-ccid.bundle/Contents/Info.plist";
+/// `usb:v08FFp1600*` for every reader that works, and after "unsupported"
+/// those that do not
+const FINGERPRINTS_AT: &str = "usr/lib/udev/hwdb.d/60-autosuspend-libfprint-2.hwdb";
+/// `ATTR{idVendor}=="03f0", ATTR{idProduct}=="0101"`
+const SCANNERS_AT: &str = "usr/lib/udev/rules.d/65-libsane.rules";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
@@ -128,11 +133,30 @@ impl Devices<'_> {
         self.scan().into_iter().map(|d| self.look(d, &missing, &choices)).collect()
     }
 
+    /// Which of SERVICES runs this device?
+    fn service(&self, d: &Device) -> Option<&'static str> {
+        if !d.driver.is_empty() || !d.key.starts_with("usb:") {
+            return None;
+        }
+        let interface = |kind: u32| d.nodes.iter().any(|n| hex(&n.join("bInterfaceClass")) == kind);
+        if interface(0x0b) && self.at(CARD_READERS_AT).exists() {
+            return Some(SERVICES[0].0);
+        }
+        let text = |path: &str| std::fs::read_to_string(self.at(path)).unwrap_or_default();
+        let (vendor, product) = d.ids.split_once(':')?;
+        let line = format!("usb:v{}p{}*", vendor.to_uppercase(), product.to_uppercase());
+        if text(FINGERPRINTS_AT).lines().take_while(|l| !l.contains("unsupported")).any(|l| l.starts_with(&line)) {
+            return Some(SERVICES[1].0);
+        }
+        let rule = format!("ATTR{{idVendor}}==\"{vendor}\", ATTR{{idProduct}}==\"{product}\"");
+        text(SCANNERS_AT).lines().any(|l| l.starts_with(&rule)).then_some(SERVICES[2].0)
+    }
+
     fn look(&self, device: Device, missing: &[(String, String)], choices: &[(String, String)]) -> Driven {
         let (fits, mut module) = (self.fits(&device), self.module(&device));
-        let by_service = device.driver.is_empty() && device.key.starts_with("usb:") && device.nodes.iter().any(|n| hex(&n.join("bInterfaceClass")) == 0x0b) && self.at(CARD_READERS_AT).exists();
-        if by_service {
-            module = CARD_READERS.into();
+        let service = self.service(&device);
+        if let Some(s) = service {
+            module = s.into();
         }
         let chosen = choices.iter().find(|(k, _)| *k == device.key).map(|(_, m)| m.clone());
         let files: Vec<String> = missing
@@ -153,7 +177,7 @@ impl Devices<'_> {
         let problem = match () {
             // the input itself has no driver, what it is connected to has
             _ if !device.enabled || device.key.starts_with("input:") => None,
-            _ if by_service => None,
+            _ if service.is_some() => None,
             _ if !works && !files.is_empty() => Some(Problem::Firmware(files)),
             _ if device.driver.is_empty() && fits.is_empty() => Some(Problem::NoDriver),
             _ if device.driver.is_empty() => Some(Problem::NotStarted),
@@ -169,8 +193,8 @@ impl Devices<'_> {
     }
 
     pub fn about(&self, module: &str) -> About {
-        if module == CARD_READERS {
-            return About { description: "Smart card readers".into(), version: String::new(), license: "LGPL".into(), builtin: false };
+        if let Some((_, what, _)) = SERVICES.iter().find(|s| s.0 == module) {
+            return About { description: (*what).into(), version: String::new(), license: "LGPL".into(), builtin: false };
         }
         let out = self.sys.run("modinfo", &["--", module]).stdout;
         let get = |key: &str| out.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).unwrap_or("").trim().to_string();

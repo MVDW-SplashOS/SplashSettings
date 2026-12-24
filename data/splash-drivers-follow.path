@@ -1,0 +1,6 @@
+[Unit]
+Description=Looks whether a driver is being installed
+ConditionUser=!@system
+
+[Path]
+PathChanged=/run/splashos/drivers

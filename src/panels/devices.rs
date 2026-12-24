@@ -6,7 +6,7 @@
 
 use crate::devices::{Category, Devices as Model};
 use super::extra::ExtraDrivers;
-use crate::drivers::{Driven, Problem, AUTOMATIC, CARD_READERS};
+use crate::drivers::{Driven, Problem, AUTOMATIC, SERVICES};
 use crate::gui::{self, Config};
 use adw::prelude::*;
 use gtk::glib;
@@ -353,7 +353,8 @@ impl Devices {
         let technical = gui::group("Technical Details", "");
         let about = self.model().about(&d.module);
         let files = if let Some(Problem::Firmware(f)) = &d.problem { f.join("\n") } else { String::new() };
-        let part = if d.module.is_empty() { "" } else if d.module == CARD_READERS { "System service (pcscd)" } else if about.builtin { "In the kernel" } else { "Kernel module" };
+        let service = SERVICES.iter().find(|s| s.0 == d.module).map(|s| s.2);
+        let part = if d.module.is_empty() { "" } else if let Some(s) = service { s } else if about.builtin { "In the kernel" } else { "Kernel module" };
         let details = [
             ("Manufacturer", d.device.maker.as_str()),
             ("Kind", d.device.category.title()),

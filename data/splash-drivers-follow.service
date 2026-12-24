@@ -1,0 +1,9 @@
+[Unit]
+Description=Tells how the installation of a driver goes
+ConditionUser=!@system
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/splash-drivers follow
+Slice=background.slice

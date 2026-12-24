@@ -1,2 +1,2 @@
 # A USB device was plugged in: is there a driver to install for it?
-ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TEST=="/var/lib/splashos/drivers/index.json", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="splash-drivers-notify.service"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TAG+="systemd", ENV{SYSTEMD_WANTS}+="splash-drivers-auto.service", ENV{SYSTEMD_USER_WANTS}+="splash-drivers-notify.service"

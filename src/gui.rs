@@ -51,6 +51,8 @@ pub struct Config {
     pub registry: Vec<String>,
     /// the root helper for the accounts
     pub users: Vec<String>,
+    /// where the service for fingerprints is
+    pub fingers: gio::BusType,
     /// where /sys, /proc and /var are ("/")
     pub root: PathBuf,
 }
@@ -109,7 +111,7 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from(sys.env("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache"))
             .join("splashos-updates");
         let advanced = crate::advanced::Advanced::from_sys(&*sys);
-        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), udisks: crate::disks::real(), advanced, devices, drivers, registry, users, root }
+        Config { sys, spawn, spawn_input: real_spawn_input(), helper, curl, reboot, cache, activate: panels::apps::real_activate(), wayfire: crate::wayfire::real(), udisks: crate::disks::real(), advanced, devices, drivers, registry, users, fingers: gio::BusType::System, root }
     }
 
     pub fn spawn(&self, argv: &[&str], done: impl FnOnce(Out) + 'static) {

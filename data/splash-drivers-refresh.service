@@ -1,6 +1,7 @@
 [Unit]
 Description=Fetches the list of drivers that can be installed
 RequiresMountsFor=/var/lib/splashos
+OnSuccess=splash-drivers-auto.service
 
 [Service]
 Type=oneshot

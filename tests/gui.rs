@@ -180,7 +180,7 @@ fn world(name: &str) -> World {
     let advanced = splash_settings::advanced::Advanced::load(&tmp.path("home/settings.json"));
     // everything, for the pages; "simple" is the other view
     advanced.set(true);
-    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, udisks: disk_call, advanced, devices: vec!["devices".into()], drivers: vec!["drivers".into()], registry: vec!["registry".into()], users: vec!["users".into()], root: tmp.path("root") });
+    let cfg = Rc::new(Config { sys: sys.clone(), spawn, spawn_input, helper: vec!["helper".into()], curl, reboot: vec!["reboot".into(), "now".into()], cache: tmp.path("cache"), activate, wayfire, udisks: disk_call, advanced, devices: vec!["devices".into()], drivers: vec!["drivers".into()], registry: vec!["registry".into()], users: vec!["users".into()], fingers: gtk::gio::BusType::Session, root: tmp.path("root") });
     World { sys, slow, cfg, tmp, actions, desktop, udisks }
 }
 
@@ -644,7 +644,7 @@ fn extra_drivers(app: &adw::Application) {
     w.sys.on("udevadm info --export-db", Out::ok(fixture::UDEV));
     let win = open(app, &w, "devices");
     let d = win.panel("devices").get::<Devices>();
-    assert!(!d.extra.group.is_visible(), "nothing to offer");
+    assert!(d.extra.rows.borrow().is_empty(), "nothing to offer");
 
     // the graphics card has one, and the Wi-Fi stick that has none
     let file = |name: &str| format!(r#"{{"url":"https://x.org/{name}","name":"{name}","sha256":"{}","size":549000000}}"#, "a".repeat(64));
@@ -653,7 +653,7 @@ fn extra_drivers(app: &adw::Application) {
     };
     let list = |version: &str| format!(r#"{{"format":1,"made":1,"drivers":[{},{}]}}"#, one("card", "Graphics Driver", version, "pci", "10de"), one("wifi", "Wi-Fi Driver", version, "usb", "0bda"));
     fixture::put(&root, "var/lib/splashos/drivers", &[("index.json", &list("1.0"))]);
-    spin("offered", || d.extra.group.is_visible());
+    spin("offered", || !d.extra.rows.borrow().is_empty());
     let row = |name: &str| {
         let rows = d.extra.rows.borrow();
         let r = rows.iter().find(|r| r.offer.driver.name == name).unwrap_or_else(|| panic!("no {name}"));
@@ -667,6 +667,37 @@ fn extra_drivers(app: &adw::Application) {
     let stick = d.rows.borrow().iter().find(|r| r.driven.device.key.starts_with("usb:0bda")).unwrap().row.clone();
     assert!(stick.subtitle().unwrap().contains("additional driver"));
     assert_eq!(d.summary.subtitle().as_deref(), Some("A driver can be installed"));
+
+    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+        std::thread::sleep(Duration::from_millis(400));
+        settle();
+        let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("drivers.png")).status();
+    }
+    // all of them without a question, but one about that
+    let auto = &d.extra.auto;
+    let answer = |r: &str| {
+        let dialog = d.extra.confirm.borrow().clone();
+        dialog.expect("asks").emit_by_name::<()>("response", &[&r]);
+    };
+    auto.set_active(true);
+    assert!(d.extra.confirm.borrow().as_ref().unwrap().body().contains("licenses"));
+    answer("cancel");
+    assert!(!auto.is_active() && !w.slow.ran("drivers"));
+    auto.set_active(true);
+    fixture::put(&root, "var/lib/splashos/drivers", &[("automatic", "")]);
+    answer("yes");
+    assert!(w.slow.ran("drivers auto on"));
+    spin("on", || auto.is_sensitive());
+    assert!(auto.is_active());
+    std::fs::remove_file(root.join("var/lib/splashos/drivers/automatic")).unwrap();
+    w.slow.once("drivers auto", Out::fail("no\n"));
+    fixture::put(&root, "var/lib/splashos/drivers", &[("automatic", "")]);
+    auto.set_active(false);
+    spin("refused", || auto.is_sensitive());
+    assert!(auto.is_active() && w.slow.ran("drivers auto off"));
+    std::fs::remove_file(root.join("var/lib/splashos/drivers/automatic")).unwrap();
+    spin("off", || !auto.is_active());
+    w.slow.calls.borrow_mut().clear();
 
     // the license first; cancelled
     act.emit_clicked();
@@ -1979,6 +2010,124 @@ fn linked(app: &adw::Application) {
 }
 
 /// Who can log in: adding, changing and removing, and automatic login.
+/// A service like fprintd with a reader, on the bus of the test.
+fn fake_fprintd(calls: Rc<std::cell::RefCell<Vec<String>>>, known: Rc<std::cell::RefCell<Vec<String>>>) -> gtk::gio::DBusConnection {
+    use gtk::gio;
+    const XML: &str = r#"<node><interface name="net.reactivated.Fprint.Manager"><method name="GetDevices"><arg type="ao" direction="out"/></method></interface>
+<interface name="net.reactivated.Fprint.Device"><method name="ListEnrolledFingers"><arg type="s" direction="in"/><arg type="as" direction="out"/></method><method name="DeleteEnrolledFinger"><arg type="s" direction="in"/></method>
+<method name="Claim"><arg type="s" direction="in"/></method><method name="Release"/><method name="EnrollStart"><arg type="s" direction="in"/></method><method name="EnrollStop"/>
+<property name="name" type="s" access="read"/><property name="num-enroll-stages" type="i" access="read"/><property name="scan-type" type="s" access="read"/></interface></node>"#;
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
+    let node = gio::DBusNodeInfo::for_xml(XML).unwrap();
+    for (path, name) in [("/net/reactivated/Fprint/Manager", "net.reactivated.Fprint.Manager"), ("/net/reactivated/Fprint/Device/0", "net.reactivated.Fprint.Device")] {
+        let (calls, known) = (calls.clone(), known.clone());
+        bus.register_object(path, &node.lookup_interface(name).unwrap())
+            .method_call(move |_, _, _, _, method, args, reply| {
+                let arg = args.try_child_value(0).and_then(|v| v.get::<String>()).unwrap_or_default();
+                calls.borrow_mut().push(format!("{method} {arg}").trim().to_string());
+                match method {
+                    "GetDevices" => reply.return_value(Some(&(vec![glib::variant::ObjectPath::try_from("/net/reactivated/Fprint/Device/0").unwrap()],).to_variant())),
+                    "ListEnrolledFingers" if known.borrow().is_empty() => reply.return_dbus_error("net.reactivated.Fprint.Error.NoEnrolledPrints", "none"),
+                    "ListEnrolledFingers" => reply.return_value(Some(&(known.borrow().clone(),).to_variant())),
+                    "EnrollStart" if arg == "left-thumb" => reply.return_dbus_error("net.reactivated.Fprint.Error.PermissionDenied", "Not Authorized"),
+                    _ => {
+                        if method == "DeleteEnrolledFinger" {
+                            known.borrow_mut().retain(|f| *f != arg);
+                        }
+                        reply.return_value(None);
+                    }
+                }
+            })
+            .property(|_, _, _, _, name| match name {
+                "name" => "A Reader".to_variant(),
+                "num-enroll-stages" => 4i32.to_variant(),
+                _ => "press".to_variant(),
+            })
+            .build()
+            .unwrap();
+    }
+    gio::bus_own_name_on_connection(&bus, "net.reactivated.Fprint", gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {});
+    bus
+}
+
+fn fingerprints(app: &adw::Application) {
+    let w = world("fingerprints");
+    let calls: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
+    let known = Rc::new(std::cell::RefCell::new(vec!["right-index-finger".to_string()]));
+    let win = open(app, &w, "accounts");
+    let p = win.panel("accounts").get::<Accounts>().prints.clone();
+    std::thread::sleep(Duration::from_millis(200));
+    settle();
+    assert!(!p.group.is_visible(), "no reader");
+    win.window.close();
+
+    let bus = fake_fprintd(calls.clone(), known.clone());
+    settle();
+    let win = open(app, &w, "accounts");
+    let p = win.panel("accounts").get::<Accounts>().prints.clone();
+    spin("the reader", || p.group.is_visible());
+    assert_eq!(p.rows.borrow()[0].1.title(), "Right Index Finger");
+    let say = |result: &str, done: bool| {
+        bus.emit_signal(None, "/net/reactivated/Fprint/Device/0", "net.reactivated.Fprint.Device", "EnrollStatus", Some(&(result, done).to_variant())).unwrap();
+    };
+    let ran = |what: &str| calls.borrow().iter().any(|c| c == what);
+    let dialog = || p.dialog.borrow().clone().expect("a dialog");
+    let answer = |r: &str| {
+        let d = dialog().dialog.clone();
+        d.emit_by_name_with_details::<()>("response", glib::Quark::from_str(r), &[&r]);
+        d.force_close();
+    };
+
+    // a new one, that is not in the choice when it is there
+    p.add.emit_clicked();
+    let which = dialog().which.clone();
+    assert_eq!(which.model().unwrap().n_items(), 9);
+    which.set_selected(0);
+    answer("start");
+    spin("reading", || ran("EnrollStart right-middle-finger"));
+    let d = dialog();
+    say("enroll-stage-passed", false);
+    spin("a part", || d.bar.fraction() == 0.25);
+    say("enroll-finger-not-centered", false);
+    spin("a hint", || d.say.text().contains("middle"));
+    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+        std::thread::sleep(Duration::from_millis(400));
+        settle();
+        let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("fingerprints.png")).status();
+    }
+    known.borrow_mut().push("right-middle-finger".into());
+    say("enroll-completed", true);
+    spin("known", || p.rows.borrow().len() == 2);
+    assert!(d.bar.fraction() == 1.0 && d.dialog.response_label("cancel") == "Done" && ran("EnrollStop") && ran("Release"));
+    answer("cancel");
+
+    // stopped halfway
+    calls.borrow_mut().clear();
+    p.add.emit_clicked();
+    answer("start");
+    spin("reading", || ran("EnrollStart right-ring-finger"));
+    answer("cancel");
+    spin("free again", || ran("EnrollStop") && ran("Release"));
+    settle();
+    assert!(p.dialog.borrow().is_none());
+
+    // no password
+    p.add.emit_clicked();
+    let l = dialog();
+    l.which.set_selected(l.which.model().unwrap().n_items() - 1);
+    answer("start");
+    let d = dialog();
+    spin("refused", || d.say.text().contains("Not Authorized"));
+    answer("cancel");
+
+    // away
+    let forget = p.rows.borrow()[0].2.clone();
+    forget.emit_clicked();
+    spin("removed", || p.rows.borrow().len() == 1);
+    assert!(ran("DeleteEnrolledFinger right-index-finger"));
+    win.window.close();
+}
+
 fn people(app: &adw::Application) {
     let w = world("people");
     let passwd = "root:x:0:0::/root:/bin/bash\nsplash:x:1000:1000:SplashOS User:/home/splash:/bin/bash\n";
@@ -3166,7 +3315,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 38] = [
+        let scenarios: [(&str, Scenario); 39] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -3193,6 +3342,7 @@ fn main() {
             ("SplashOS account", splash_account),
             ("new install", new_install),
             ("people", people),
+            ("fingerprints", fingerprints),
             ("the accounts service", accounts_service),
             ("settings of apps", app_settings),
             ("desktop", desktop),

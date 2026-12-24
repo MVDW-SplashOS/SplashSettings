@@ -22,6 +22,7 @@ pub struct ExtraDrivers {
     cfg: Rc<Config>,
     me: Weak<ExtraDrivers>,
     pub group: adw::PreferencesGroup,
+    pub auto: adw::SwitchRow,
     pub rows: RefCell<Vec<Row>>,
     pub confirm: RefCell<Option<adw::AlertDialog>>,
     /// this driver is being changed from here
@@ -41,9 +42,20 @@ fn the(o: &Offer) -> String {
 
 impl ExtraDrivers {
     pub fn new(cfg: &Rc<Config>) -> Rc<ExtraDrivers> {
-        let group = gui::group("Additional Drivers", "Not part of SplashOS, but made for a device of this computer.");
-        group.set_visible(false);
-        Rc::new_cyclic(|me| ExtraDrivers { cfg: cfg.clone(), me: me.clone(), group, rows: RefCell::default(), confirm: RefCell::default(), busy: RefCell::default(), tick: Cell::new(false) })
+        let group = gui::group("Additional Drivers", "Some devices need a driver of their maker, which is not part of SplashOS.");
+        let auto = adw::SwitchRow::builder().title("Install Automatically").subtitle("When a device of this computer needs one").build();
+        group.add(&auto);
+        let d = Rc::new_cyclic(|me| ExtraDrivers { cfg: cfg.clone(), me: me.clone(), group, auto, rows: RefCell::default(), confirm: RefCell::default(), busy: RefCell::default(), tick: Cell::new(false) });
+        let me = d.me.clone();
+        d.auto.connect_active_notify(move |s| {
+            let Some(d) = me.upgrade() else { return };
+            match (s.is_active(), Extras::new(&*d.cfg.sys, &d.cfg.root).automatic()) {
+                (true, false) => d.ask_automatic(),
+                (false, true) => d.change("auto", "off"),
+                _ => {}
+            }
+        });
+        d
     }
 
     /// Is there one to install for this hardware ("10de:2684")?
@@ -52,7 +64,12 @@ impl ExtraDrivers {
     }
 
     pub fn refresh(&self) {
-        let mut offers = Extras::new(&*self.cfg.sys, &self.cfg.root).offers();
+        let extras = Extras::new(&*self.cfg.sys, &self.cfg.root);
+        let mut offers = extras.offers();
+        // not while there is a question about it
+        if self.confirm.borrow().is_none() && self.busy.borrow().is_none() {
+            self.auto.set_active(extras.automatic());
+        }
         if let Some(o) = self.busy.borrow().as_ref().and_then(|b| offers.iter_mut().find(|o| o.driver.name == *b)) {
             // the helper has not said anything yet, or is waiting for a password
             if !matches!(o.state, State::Busy(..)) {
@@ -69,7 +86,6 @@ impl ExtraDrivers {
                 self.group.add(&row.row);
                 self.rows.borrow_mut().push(row);
             }
-            self.group.set_visible(!offers.is_empty());
         }
         for (r, o) in self.rows.borrow_mut().iter_mut().zip(offers) {
             r.offer = o;
@@ -163,6 +179,11 @@ impl ExtraDrivers {
         self.ask(dialog, "Agree and Install", adw::ResponseAppearance::Suggested, "install", &d.name);
     }
 
+    fn ask_automatic(&self) {
+        let body = "Drivers for the devices of this computer are then downloaded and installed without a question, now and later.\n\nThey come from the makers of the devices, not from SplashOS, and not all are open source. By switching this on you agree to their licenses.";
+        self.ask(adw::AlertDialog::new(Some("Install Drivers Automatically?"), Some(body)), "Agree and Switch On", adw::ResponseAppearance::Suggested, "auto", "on");
+    }
+
     fn ask_remove(&self, o: &Offer) {
         let what = if o.driver.restart { "After a restart the device works with the driver of SplashOS." } else { "The device may not work without it." };
         let dialog = adw::AlertDialog::new(Some(&format!("Remove {}?", the(o))), Some(what));
@@ -176,8 +197,12 @@ impl ExtraDrivers {
         let (me, name) = (self.me.clone(), name.to_string());
         dialog.connect_response(None, move |_, response| {
             let Some(d) = me.upgrade() else { return };
-            if d.confirm.borrow_mut().take().is_some() && response == "yes" {
+            let asked = d.confirm.borrow_mut().take().is_some();
+            if asked && response == "yes" {
                 d.change(verb, &name);
+            } else {
+                // a switch goes back
+                d.refresh();
             }
         });
         *self.confirm.borrow_mut() = Some(dialog.clone());
@@ -186,8 +211,10 @@ impl ExtraDrivers {
 
     fn change(&self, verb: &'static str, name: &str) {
         if self.busy.borrow().is_some() {
+            self.refresh();
             return;
         }
+        self.auto.set_sensitive(false);
         *self.busy.borrow_mut() = Some(name.to_string());
         self.refresh();
         let argv: Vec<&str> = self.cfg.drivers.iter().map(String::as_str).chain([verb, name]).collect();
@@ -195,6 +222,7 @@ impl ExtraDrivers {
         self.cfg.spawn(&argv, move |out| {
             let Some(d) = me.upgrade() else { return };
             d.busy.borrow_mut().take();
+            d.auto.set_sensitive(true);
             if !out.ok {
                 let why = out.stderr.trim().lines().last().unwrap_or("").to_string();
                 gui::toast(&d.group, if why.is_empty() { "The driver was not changed" } else { &why });
