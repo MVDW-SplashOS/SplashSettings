@@ -306,6 +306,7 @@ fn refuses() {
 fn tells_once() {
     let w = World::new("tells");
     w.x().refresh().unwrap();
+    w.x().set_automatic(false).unwrap();
     let args = ["notify".to_string()];
     assert_eq!(run(&w.x(), &args, &mut Vec::new()), 0);
     assert!(w.ran("timeout 120 notify-send"));
@@ -320,10 +321,17 @@ fn by_itself() {
     let w = World::new("auto");
     let installs = || w.calls.borrow().iter().filter(|c| c.starts_with("env") && c.ends_with("prepare")).count();
     w.x().refresh().unwrap();
+    w.x().set_automatic(false).unwrap();
     w.x().detect().unwrap();
-    assert_eq!(w.state("card"), State::Offered, "not switched on");
+    assert_eq!(w.state("card"), State::Offered, "switched off");
     assert_eq!(run(&w.x(), &["auto".into(), "on".into()], &mut Vec::new()), 0);
     assert!(w.x().automatic() && w.ran("systemctl start --no-block splash-drivers-auto.service"));
+
+    // nowhere to keep it
+    fixture::put(&w.root, "proc/self", &[("mounts", "overlay / overlay rw 0 0\n")]);
+    w.x().detect().unwrap();
+    assert_eq!(w.state("card"), State::Offered, "no data partition");
+    fixture::put(&w.root, "proc/self", &[("mounts", "x /var ext4 rw 0 0\n")]);
 
     // no connection, then there is one
     w.broken.borrow_mut().push(("curl", "curl: (6) Could not resolve host: x.org\n"));
@@ -418,7 +426,7 @@ fn tells_how_it_goes() {
     w.x().watch(&told).unwrap();
     let all = said();
     assert_eq!(all.len(), 2, "{all:?}");
-    assert!(all[0].starts_with("Getting a Driver A Driver is being") && all[1].contains("Restart to Use the Driver"), "{all:?}");
+    assert!(all[0].starts_with("Getting a Driver A Driver from Maker is being") && all[1].contains("Restart to Use the Driver"), "{all:?}");
 
     // one that failed, once
     std::fs::remove_dir_all(w.root.join(STORE).join("card.new")).unwrap();

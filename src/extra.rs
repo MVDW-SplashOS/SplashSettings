@@ -44,10 +44,10 @@ pub const RUN: &str = "run/splashos/drivers";
 /// computer that has no connection without a driver
 const SHIPPED: &str = "usr/share/splashos/drivers";
 const URL: &str = "https://syspkg.splashos.com/drivers";
-/// in STORE. AUTO: fitting drivers are installed without a question, and
-/// their licenses were agreed to. KEPT_OUT: the drivers somebody removed, or
-/// that could not be installed (`name version kernel`)
-const AUTO: &str = "automatic";
+/// in STORE. BY_HAND: fitting drivers are not installed by themselves, somebody
+/// switched that off. KEPT_OUT: the drivers somebody removed, or that could
+/// not be installed (`name version kernel`)
+const BY_HAND: &str = "by-hand";
 const KEPT_OUT: &str = "kept-out";
 /// in what `fetch` says: worth another try later
 const NOT_FETCHED: &str = "could not be downloaded.";
@@ -569,23 +569,33 @@ impl<'a> Extras<'a> {
     }
 
     pub fn automatic(&self) -> bool {
-        self.store(AUTO).exists()
+        !self.store(BY_HAND).exists()
+    }
+
+    /// Is there a data partition? Without one, such as before SplashOS is
+    /// installed, everything would be fetched again at every start.
+    fn lasting(&self) -> bool {
+        let mounts = std::fs::read_to_string(self.at("proc/self/mounts")).unwrap_or_default();
+        let kind = mounts.lines().map(|l| l.split(' ').collect::<Vec<_>>()).filter(|f| f.get(1) == Some(&"/var")).last().and_then(|f| f.get(2).copied());
+        kind.is_some_and(|k| !matches!(k, "overlay" | "tmpfs" | "ramfs"))
     }
 
     pub fn set_automatic(&self, on: bool) -> R<()> {
-        let file = self.store(AUTO);
+        let file = self.store(BY_HAND);
         if !on {
-            return if file.exists() { std::fs::remove_file(&file).map_err(say) } else { Ok(()) };
+            return std::fs::create_dir_all(self.at(STORE)).and_then(|_| std::fs::write(&file, "")).map_err(say);
         }
-        std::fs::create_dir_all(self.at(STORE)).and_then(|_| std::fs::write(&file, "")).map_err(say)?;
+        if file.exists() {
+            std::fs::remove_file(&file).map_err(say)?;
+        }
         self.sys.run("systemctl", &["start", "--no-block", "splash-drivers-auto.service"]);
         Ok(())
     }
 
-    /// Install and update what fits, when that was switched on. What does not
+    /// Install and update what fits, unless that was switched off. What does not
     /// work is tried again with another version, or another kernel.
     pub fn detect(&self) -> R<()> {
-        if !self.automatic() || self.off() {
+        if !self.automatic() || !self.lasting() || self.off() {
             return Ok(());
         }
         self.unasked.set(true);
@@ -861,7 +871,7 @@ impl<'a> Extras<'a> {
     /// As a user: a driver that fits and is not installed, once.
     pub fn notify(&self, told: &Path) -> R<()> {
         // else it is installed instead, and `follow` tells about that
-        if self.automatic() {
+        if self.automatic() && self.lasting() {
             return Ok(());
         }
         for o in self.offers() {
@@ -889,7 +899,7 @@ impl<'a> Extras<'a> {
                     State::Busy(..) if known.is_none() && unasked(name) => {
                         going.push(name.clone());
                         // without a button: it does not wait for an answer
-                        self.sys.run("notify-send", &["-a", "Settings", "-i", "com.splashos.Settings", "-h", "string:desktop-entry:com.splashos.Settings", "Getting a Driver", &format!("{title} is being downloaded and installed for a device of this computer.")]);
+                        self.sys.run("notify-send", &["-a", "Settings", "-i", "com.splashos.Settings", "-h", "string:desktop-entry:com.splashos.Settings", "Getting a Driver", &format!("{title} from {} is being downloaded and installed for a device of this computer.", o.driver.maker)]);
                     }
                     State::Busy(..) => {}
                     // also one that failed before anybody could look

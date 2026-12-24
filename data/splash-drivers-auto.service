@@ -2,8 +2,8 @@
 Description=Installs drivers for the devices of this computer by itself
 RequiresMountsFor=/var/lib/splashos
 After=splash-drivers.service
-# switched on in Settings, Devices
-ConditionPathExists=/var/lib/splashos/drivers/automatic
+# switched off in Settings, Devices
+ConditionPathExists=!/var/lib/splashos/drivers/by-hand
 # a hub brings several devices at once
 StartLimitIntervalSec=0
 

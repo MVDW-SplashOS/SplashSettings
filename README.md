@@ -206,10 +206,11 @@ recipes is in the image (`data/drivers`), and a file of a driver that is on a US
 stick or in Downloads is used, so a Wi-Fi card that needs a driver can get it
 without a connection.
 
-With "Install Automatically" on (the file `automatic` next to the drivers), `splash-drivers
-detect` installs and updates them without a question: when a device is plugged in
-and when the list was fetched. Large ones wait for a connection that is not
-metered, and one that was removed by hand stays away. `splash-drivers follow`
+`splash-drivers detect` installs and updates fitting drivers without a question:
+when a device is plugged in and when the list was fetched. "Install Automatically"
+switches that off (the file `by-hand` next to the drivers). Large ones wait for a
+connection that is not metered, one that was removed by hand stays away, and
+nothing is installed without a data partition. `splash-drivers follow`
 tells in notifications how it goes.
 
 It lives in `/var/lib/splashos/drivers/NAME`, as `/usr` is new at every start.

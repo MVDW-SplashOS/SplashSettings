@@ -43,14 +43,14 @@ fn the(o: &Offer) -> String {
 impl ExtraDrivers {
     pub fn new(cfg: &Rc<Config>) -> Rc<ExtraDrivers> {
         let group = gui::group("Additional Drivers", "Some devices need a driver of their maker, which is not part of SplashOS.");
-        let auto = adw::SwitchRow::builder().title("Install Automatically").subtitle("When a device of this computer needs one").build();
+        let auto = adw::SwitchRow::builder().title("Install Automatically").subtitle("When a device of this computer needs one. The licenses of their makers apply").build();
         group.add(&auto);
         let d = Rc::new_cyclic(|me| ExtraDrivers { cfg: cfg.clone(), me: me.clone(), group, auto, rows: RefCell::default(), confirm: RefCell::default(), busy: RefCell::default(), tick: Cell::new(false) });
         let me = d.me.clone();
         d.auto.connect_active_notify(move |s| {
             let Some(d) = me.upgrade() else { return };
             match (s.is_active(), Extras::new(&*d.cfg.sys, &d.cfg.root).automatic()) {
-                (true, false) => d.ask_automatic(),
+                (true, false) => d.change("auto", "on"),
                 (false, true) => d.change("auto", "off"),
                 _ => {}
             }
@@ -177,11 +177,6 @@ impl ExtraDrivers {
             dialog.set_extra_child(Some(&gtk::LinkButton::with_label(&d.license.1, &d.license.0)));
         }
         self.ask(dialog, "Agree and Install", adw::ResponseAppearance::Suggested, "install", &d.name);
-    }
-
-    fn ask_automatic(&self) {
-        let body = "Drivers for the devices of this computer are then downloaded and installed without a question, now and later.\n\nThey come from the makers of the devices, not from SplashOS, and not all are open source. By switching this on you agree to their licenses.";
-        self.ask(adw::AlertDialog::new(Some("Install Drivers Automatically?"), Some(body)), "Agree and Switch On", adw::ResponseAppearance::Suggested, "auto", "on");
     }
 
     fn ask_remove(&self, o: &Offer) {

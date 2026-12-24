@@ -673,30 +673,19 @@ fn extra_drivers(app: &adw::Application) {
         settle();
         let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("drivers.png")).status();
     }
-    // all of them without a question, but one about that
+    // all of them without a question: on, until somebody does not want that
     let auto = &d.extra.auto;
-    let answer = |r: &str| {
-        let dialog = d.extra.confirm.borrow().clone();
-        dialog.expect("asks").emit_by_name::<()>("response", &[&r]);
-    };
-    auto.set_active(true);
-    assert!(d.extra.confirm.borrow().as_ref().unwrap().body().contains("licenses"));
-    answer("cancel");
-    assert!(!auto.is_active() && !w.slow.ran("drivers"));
-    auto.set_active(true);
-    fixture::put(&root, "var/lib/splashos/drivers", &[("automatic", "")]);
-    answer("yes");
-    assert!(w.slow.ran("drivers auto on"));
-    spin("on", || auto.is_sensitive());
-    assert!(auto.is_active());
-    std::fs::remove_file(root.join("var/lib/splashos/drivers/automatic")).unwrap();
-    w.slow.once("drivers auto", Out::fail("no\n"));
-    fixture::put(&root, "var/lib/splashos/drivers", &[("automatic", "")]);
+    assert!(auto.is_active() && !w.slow.ran("drivers"));
     auto.set_active(false);
+    fixture::put(&root, "var/lib/splashos/drivers", &[("by-hand", "")]);
+    spin("off", || auto.is_sensitive());
+    assert!(!auto.is_active() && w.slow.ran("drivers auto off"));
+    w.slow.once("drivers auto", Out::fail("no\n"));
+    auto.set_active(true);
     spin("refused", || auto.is_sensitive());
-    assert!(auto.is_active() && w.slow.ran("drivers auto off"));
-    std::fs::remove_file(root.join("var/lib/splashos/drivers/automatic")).unwrap();
-    spin("off", || !auto.is_active());
+    assert!(!auto.is_active() && w.slow.ran("drivers auto on"));
+    std::fs::remove_file(root.join("var/lib/splashos/drivers/by-hand")).unwrap();
+    spin("on", || auto.is_active());
     w.slow.calls.borrow_mut().clear();
 
     // the license first; cancelled
