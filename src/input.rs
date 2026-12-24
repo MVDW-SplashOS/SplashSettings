@@ -177,7 +177,7 @@ pub fn has_touchpad(root: &std::path::Path) -> bool {
 // ---- shortcuts ------------------------------------------------------------------
 
 /// What Wayfire's options do, in groups.
-pub const SHORTCUTS: [(&str, &[(&str, &str)]); 5] = [
+pub const SHORTCUTS: [(&str, &[(&str, &str)]); 6] = [
     (
         "Desktop",
         &[
@@ -202,6 +202,21 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 5] = [
             ("grid/slot_l", "Tile Window to the Left"),
             ("grid/slot_r", "Tile Window to the Right"),
             ("grid/restore", "Restore Window"),
+        ],
+    ),
+    // only listed while Desktop > Tile Windows is on
+    (
+        "Tiling",
+        &[
+            ("splash-tiling/focus_left", "Go to the Window on the Left"),
+            ("splash-tiling/focus_right", "Go to the Window on the Right"),
+            ("splash-tiling/focus_up", "Go to the Window Above"),
+            ("splash-tiling/focus_down", "Go to the Window Below"),
+            ("splash-tiling/move_left", "Change Places with the Window on the Left"),
+            ("splash-tiling/move_right", "Change Places with the Window on the Right"),
+            ("splash-tiling/move_up", "Change Places with the Window Above"),
+            ("splash-tiling/move_down", "Change Places with the Window Below"),
+            ("splash-tiling/toggle", "Let a Window Float, or Tile It"),
         ],
     ),
     (
@@ -272,8 +287,10 @@ pub fn shortcuts(wayfire: &crate::wayfire::Call) -> Vec<(&'static str, Vec<(&'st
         ("input/xkb_options", Some(o)) => if o.split(',').any(|o| o == "grp:win_space_toggle") { vec!["<Super>space".to_string()] } else { Vec::new() },
         (_, b) => accelerators(&b.unwrap_or_default()),
     };
+    let tiling = ask("splash-tiling/enabled").as_deref() == Some("true");
     SHORTCUTS
         .iter()
+        .filter(|(group, _)| *group != "Tiling" || tiling)
         .map(|(group, all)| (*group, all.iter().map(|(o, title)| (*title, keys(o))).filter(|(_, k)| !k.is_empty()).collect::<Vec<_>>()))
         .filter(|(_, all)| !all.is_empty())
         .collect()

@@ -27,7 +27,7 @@ fn keywords(id: &str) -> &'static str {
         "notifications" => "do not disturb banners alerts apps",
         "defaults" => "browser web mail music video photos pdf open with files",
         "accessibility" => "a11y large text contrast zoom pointer cursor size scrollbars animations vision",
-        "desktop" => "icons trash drives home",
+        "desktop" => "icons trash drives home tiling windows side by side split buttons minimize maximize",
         "accounts" => "users people password administrator login google youtube online sudo run0 root polkit",
         "devices" => "hardware drivers firmware usb webcam camera printer graphics",
         "disks" => "storage drive partition format usb stick space eject",
