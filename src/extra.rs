@@ -287,7 +287,10 @@ impl<'a> Extras<'a> {
         let limit = if f.size > 0 { size.as_str() } else { "4000000" };
         let out = self.sys.run("curl", &["-fsSL", "--proto", "=https", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "--max-filesize", limit, "-A", "SplashOS", "-o", &to, "--", &f.url]);
         if !out.ok {
-            return Err(format!("{} could not be downloaded. {}", f.name, out.stderr.trim().lines().last().unwrap_or("").trim_start_matches("curl: ")).trim_end().into());
+            // "curl: (6) Could not resolve host: x.org"
+            let why = out.stderr.trim().lines().last().unwrap_or("").to_string();
+            let why = if why.contains("resolve host") { "There is no connection to the internet" } else { why.split_once(") ").map_or(why.as_str(), |w| w.1) };
+            return Err(format!("{} could not be downloaded. {why}", f.name).trim_end().into());
         }
         if !f.sha256.is_empty() {
             let sum = self.sys.run("sha256sum", &["--", &to]);

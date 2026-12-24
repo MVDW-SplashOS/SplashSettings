@@ -267,6 +267,11 @@ fn refuses() {
     assert!(w.x().refresh().unwrap_err().contains("older"));
     assert_eq!(w.offer("card").unwrap().driver.version, "1.0");
 
+    // no connection
+    w.broken.borrow_mut().push(("curl", "curl: (6) Could not resolve host: x.org\n"));
+    assert_eq!(w.x().install("card").unwrap_err(), "recipe.tar.gz could not be downloaded. There is no connection to the internet");
+    w.broken.borrow_mut().clear();
+
     // the wrong file
     w.broken.borrow_mut().push(("sha256sum", ""));
     assert!(w.x().install("card").unwrap_err().contains("not the file it should be"));
