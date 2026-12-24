@@ -872,7 +872,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "splash-account"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#8f44ff7795a158ad285e3f643507272127b86d3a"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#1722d039ac0c383e2987c4449cdf5c6e84a30ee4"
 dependencies = [
  "argon2",
  "base64",
@@ -892,7 +892,7 @@ dependencies = [
 [[package]]
 name = "splash-net"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#8f44ff7795a158ad285e3f643507272127b86d3a"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#1722d039ac0c383e2987c4449cdf5c6e84a30ee4"
 dependencies = [
  "async-channel",
  "glib",
