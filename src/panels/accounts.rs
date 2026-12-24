@@ -123,6 +123,7 @@ impl Splash {
                 Part::Linked => ("Linked Accounts", "Sign in to Google once, for all your devices"),
                 Part::Settings => ("Settings", "Style, accent color, clock, accessibility and scrolling"),
                 Part::Apps => ("Apps", "Your account remembers them, and your other devices can send new ones"),
+                Part::Notes => ("Notes", "Your sticky notes, with their lists, pictures and drawings"),
             };
             let row = adw::SwitchRow::builder().title(title).subtitle(about).active(cloud.syncs(p)).build();
             let (cloud, me) = (cloud.clone(), me.clone());

@@ -48,16 +48,19 @@ pub enum Part {
     Linked,
     Settings,
     Apps,
+    /// synced by Notes itself
+    Notes,
 }
 
 impl Part {
-    pub const ALL: [Part; 3] = [Part::Linked, Part::Settings, Part::Apps];
+    pub const ALL: [Part; 4] = [Part::Linked, Part::Settings, Part::Apps, Part::Notes];
 
     fn key(self) -> &'static str {
         match self {
             Part::Linked => "linked",
             Part::Settings => "settings",
             Part::Apps => "apps",
+            Part::Notes => "notes",
         }
     }
 }
