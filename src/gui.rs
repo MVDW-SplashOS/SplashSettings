@@ -459,6 +459,40 @@ pub fn info_row(title: &str, value: &str) -> adw::ActionRow {
     row
 }
 
+/// A row that goes somewhere.
+pub fn next(title: &str, about: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::builder().title(title).subtitle(about).activatable(true).build();
+    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    row
+}
+
+/// How long ago that was.
+pub fn ago(t: i64) -> String {
+    match (glib::real_time() / 1_000_000 - t).max(0) / 60 {
+        0..=1 => "Just now".into(),
+        m @ 2..=59 => format!("{m} minutes ago"),
+        60..=119 => "An hour ago".into(),
+        m @ 120..=2879 => format!("{} hours ago", m / 60),
+        m => format!("{} days ago", m / 1440),
+    }
+}
+
+/// The logo of a company, from its file. Some have another one for the dark
+/// style.
+pub fn logo(light: &'static [u8], dark: Option<&'static [u8]>) -> gtk::Image {
+    let image = gtk::Image::builder().pixel_size(24).build();
+    let show = move |i: &gtk::Image, is_dark: bool| i.set_from_gicon(&gio::BytesIcon::new(&glib::Bytes::from_static(dark.filter(|_| is_dark).unwrap_or(light))));
+    let style = adw::StyleManager::default();
+    show(&image, style.is_dark());
+    if dark.is_some() {
+        let i = image.downgrade();
+        style.connect_dark_notify(move |s| if let Some(i) = i.upgrade() {
+            show(&i, s.is_dark());
+        });
+    }
+    image
+}
+
 pub fn button(label: &str, style: &str) -> gtk::Button {
     let b = gtk::Button::with_label(label);
     b.set_valign(gtk::Align::Center);

@@ -1471,6 +1471,267 @@ fn linked_calendars(app: &adw::Application) {
     win.window.close();
 }
 
+/// Passwords on the bus: `said` is what it was told, `error` what Disconnect
+/// and Sync answer.
+struct FakePasswords {
+    bus: gio::DBusConnection,
+    id: Option<gio::RegistrationId>,
+    said: Rc<std::cell::RefCell<Vec<String>>>,
+    to: Rc<std::cell::RefCell<String>>,
+}
+
+impl FakePasswords {
+    const XML: &'static str = r#"<node><interface name="com.splashos.Passwords.Managers">
+<method name="Connect"><arg name="fields" type="h" direction="in"/><arg name="job" type="s" direction="out"/></method>
+<method name="Answer"><arg name="job" type="s" direction="in"/><arg name="code" type="h" direction="in"/></method>
+<method name="Cancel"><arg name="job" type="s" direction="in"/></method>
+<method name="Sync"><arg name="manager" type="s" direction="in"/><arg name="error" type="s" direction="out"/></method>
+<method name="Disconnect"><arg name="manager" type="s" direction="in"/><arg name="error" type="s" direction="out"/></method>
+<signal name="Step"><arg name="job" type="s"/><arg name="what" type="s"/><arg name="text" type="s"/></signal>
+</interface></node>"#;
+
+    fn new() -> FakePasswords {
+        use splash_settings::panels::passwords::{INTERFACE, NAME, PATH};
+        // (a connection of its own, as the real one has)
+        let address = gio::dbus_address_get_for_bus_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
+        let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION;
+        let bus = gio::DBusConnection::for_address_sync(&address, flags, None, gio::Cancellable::NONE).unwrap();
+        let said: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
+        let to: Rc<std::cell::RefCell<String>> = Rc::default();
+        let (s, t) = (said.clone(), to.clone());
+        let info = gio::DBusNodeInfo::for_xml(Self::XML).unwrap().lookup_interface(INTERFACE).unwrap();
+        let id = bus.register_object(PATH, &info).method_call(move |_, sender, _, _, method, args, call| {
+            t.replace(sender.unwrap().into());
+            let first = || args.child_value(0).get::<String>().unwrap_or_default();
+            let pipe = |i: usize| {
+                let n = args.child_value(i).get::<glib::variant::Handle>().unwrap().0;
+                let fd = call.message().unix_fd_list().unwrap().get(n).unwrap();
+                std::io::read_to_string(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) }).unwrap()
+            };
+            let (what, answer) = match method {
+                "Connect" => (format!("Connect {}", pipe(0)), ("job",).to_variant()),
+                "Answer" => (format!("Answer {} {}", first(), pipe(1)), ().to_variant()),
+                "Cancel" => (format!("Cancel {}", first()), ().to_variant()),
+                m => (format!("{m} {}", first()), ("",).to_variant()),
+            };
+            s.borrow_mut().push(what);
+            call.return_value(Some(&answer));
+        }).build().unwrap();
+        bus.call_sync(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", Some(&(NAME, 4u32).to_variant()), None, gio::DBusCallFlags::NONE, 5000, gio::Cancellable::NONE).unwrap();
+        FakePasswords { bus, id: Some(id), said, to }
+    }
+
+    fn step(&self, what: &str, text: &str) {
+        use splash_settings::panels::passwords::{INTERFACE, PATH};
+        self.bus.emit_signal(Some(&self.to.borrow()), PATH, INTERFACE, "Step", Some(&("job", what, text).to_variant())).unwrap();
+    }
+
+    fn told(&self, what: &str) {
+        spin(what, || self.said.borrow().last().is_some_and(|s| s.starts_with(what)));
+    }
+}
+
+/// The same with the real Passwords, which runs already: SPLASH_KDBX is a file
+/// with the password "open". (Somebody else answers what Passwords asks.)
+fn real_passwords(app: &adw::Application) {
+    use splash_settings::panels::passwords;
+    let Some(kdbx) = std::env::var_os("SPLASH_KDBX") else { return };
+    let w = world("real-passwords");
+    w.sys.command("splash-passwords");
+    // (where the real one writes)
+    let data = PathBuf::from(std::env::var_os("SPLASH_DATA").unwrap());
+    std::os::unix::fs::symlink(data.join("splash-passwords"), glib::user_data_dir().join("splash-passwords")).unwrap();
+    let win = open(app, &w, "accounts");
+    let m = win.panel("accounts").get::<Accounts>().managers.clone().unwrap();
+    m.add.emit_by_name::<()>("activated", &[]);
+    settle();
+    let d = m.choosing.borrow().clone().unwrap();
+    find(d.upcast_ref(), "KeePass").downcast::<adw::ActionRow>().unwrap().emit_by_name::<()>("activated", &[]);
+    settle();
+    let f = m.form.borrow().clone().unwrap();
+    f.set_file("account", kdbx.to_str().unwrap());
+    let password = |v: &str| find(f.dialog.upcast_ref(), "Password").downcast::<adw::EntryRow>().unwrap().set_text(v);
+    password("wrong");
+    f.go.emit_clicked();
+    spin("refused", || says(f.dialog.upcast_ref(), "That is not the password of this file"));
+    password("open");
+    f.go.emit_clicked();
+    spin("the dialog is closed", || m.form.borrow().is_none());
+    // (a test's folder is new, so nobody watches it yet)
+    spin("connected", || { m.refresh(); m.rows.borrow().len() == 1 });
+    assert!(m.rows.borrow()[0].1.subtitle().unwrap().ends_with(".kdbx · 1 login"));
+    let row = m.rows.borrow()[0].1.clone();
+    row.emit_by_name::<()>("activated", &[]);
+    settle();
+    let d = m.detail.borrow().clone().unwrap();
+    d.sync.emit_clicked();
+    assert!(!d.sync.is_sensitive());
+    spin("synced", || d.sync.is_sensitive());
+    assert_eq!(d.synced.subtitle().unwrap(), "Just now");
+    d.disconnect.emit_clicked();
+    spin("a question", || win.window.visible_dialog().and_downcast::<adw::AlertDialog>().is_some());
+    press(&win.window, "Disconnect");
+    spin("disconnected", || m.rows.borrow().is_empty() && m.detail.borrow().is_none());
+    assert_eq!(std::fs::read_to_string(passwords::file()).unwrap().trim(), "[]");
+    win.window.close();
+}
+
+fn password_managers(app: &adw::Application) {
+    use splash_settings::panels::passwords;
+    let w = world("password-managers");
+    let win = open(app, &w, "accounts");
+    assert!(win.panel("accounts").get::<Accounts>().managers.is_none());
+    win.window.close();
+    settle();
+
+    w.sys.command("splash-passwords");
+    let mut service = FakePasswords::new();
+    let win = open(app, &w, "accounts");
+    let a = win.panel("accounts").get::<Accounts>();
+    let m = a.managers.clone().unwrap();
+    let rows = || m.rows.borrow().iter().map(|(_, r)| format!("{}: {}", r.title(), r.subtitle().unwrap_or_default())).collect::<Vec<_>>();
+    let activate = |r: &adw::ActionRow| r.emit_by_name::<()>("activated", &[]);
+    let write = |all: Value| {
+        std::fs::create_dir_all(passwords::file().parent().unwrap()).unwrap();
+        // (as Passwords does: another file in its place)
+        let new = passwords::file().with_extension("new");
+        std::fs::write(&new, all.to_string()).unwrap();
+        std::fs::rename(new, passwords::file()).unwrap();
+    };
+    let start = |name: &str| {
+        activate(&m.add);
+        settle();
+        let d = m.choosing.borrow().clone().unwrap();
+        if name == "Bitwarden" {
+            picture("managers-choose");
+        }
+        activate(&find(d.upcast_ref(), name).downcast().unwrap());
+        settle();
+        m.form.borrow().clone().unwrap()
+    };
+    let fill = |f: &str, v: &str| find(m.form.borrow().as_ref().unwrap().dialog.upcast_ref(), f).downcast::<adw::EntryRow>().unwrap().set_text(v);
+    assert!(rows().is_empty());
+
+    // Bitwarden: a wrong password, and then a code
+    let f = start("Bitwarden");
+    assert!(!f.go.is_sensitive());
+    fill("Email Address", "me@example.org");
+    fill("Master Password", "wrong");
+    picture("managers-bitwarden");
+    f.go.emit_clicked();
+    service.told("Connect");
+    let sent: Value = serde_json::from_str(service.said.borrow()[0].strip_prefix("Connect ").unwrap()).unwrap();
+    assert_eq!(sent, json!({"kind": "bitwarden", "account": "me@example.org", "password": "wrong", "server": ""}));
+    service.step("doing", "Signing in…");
+    spin("busy", || says(f.dialog.upcast_ref(), "Signing in…"));
+    service.step("failed", "That is not right");
+    spin("back", || says(f.dialog.upcast_ref(), "That is not right"));
+    picture("managers-wrong");
+    fill("Master Password", "right");
+    f.go.emit_clicked();
+    service.told("Connect {\"account\":\"me@example.org\",\"kind\":\"bitwarden\",\"password\":\"right\"");
+    service.step("code", "The code of your two-step login");
+    spin("a code", || f.code.is_mapped());
+    picture("managers-code");
+    f.code.set_text(" 123456 ");
+    f.code.emit_by_name::<()>("entry-activated", &[]);
+    service.told("Answer job 123456");
+    let now = glib::real_time() / 1_000_000;
+    let bitwarden = json!({"id": "a", "kind": "bitwarden", "account": "me@example.org", "server": "", "synced": now, "error": "", "logins": 42});
+    write(json!([bitwarden]));
+    service.step("done", "a");
+    spin("connected", || m.form.borrow().is_none() && rows() == ["Bitwarden: me@example.org · 42 logins"]);
+    drop(f);
+
+    // KeePass needs a file, but no password
+    let f = start("KeePass");
+    assert!(!f.go.is_sensitive());
+    f.set_file("account", "/home/me/My & Co.kdbx");
+    assert!(f.go.is_sensitive());
+    picture("managers-keepass");
+    f.go.emit_clicked();
+    service.told("Connect {\"account\":\"/home/me/My & Co.kdbx\"");
+    // closed while it is busy
+    f.dialog.close();
+    service.told("Cancel job");
+    spin("the form is gone", || m.form.borrow().is_none());
+    drop(f);
+    // the unlocking was given up: nothing is wrong
+    let f = start("1Password");
+    assert!(!f.go.is_sensitive());
+    picture("managers-1password");
+    fill("Email Address", "me@example.org");
+    fill("Secret Key", "A3-XXXX");
+    fill("Password", "secret");
+    f.go.emit_clicked();
+    service.told("Connect");
+    assert!(service.said.borrow().last().unwrap().contains("\"server\":\"my.1password.com\""));
+    service.step("failed", "cancelled");
+    spin("the form again", || f.go.is_mapped());
+    assert!(!says(f.dialog.upcast_ref(), "cancelled"));
+    f.dialog.close();
+    spin("closed", || m.form.borrow().is_none());
+    drop(f);
+
+    // all of them; one has a problem
+    write(json!([bitwarden, {"id": "b", "kind": "one-password", "account": "me@work.example", "server": "work.1password.com", "synced": now, "error": "", "logins": 1}, {"id": "c", "kind": "proton-pass", "account": "me@proton.example", "synced": now, "logins": 7}, {"id": "d", "kind": "keepass", "account": "/home/me/My & Co.kdbx", "synced": 0, "error": "The file is not there", "logins": 0}]));
+    spin("all", || rows().len() == 4);
+    assert_eq!(rows()[1..], ["1Password: me@work.example · 1 login", "Proton Pass: me@proton.example · 7 logins", "KeePass: My & Co.kdbx · The file is not there"]);
+    // (down to it)
+    m.add.grab_focus();
+    settle();
+    picture("managers");
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+    settle();
+    picture("managers-dark");
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::Default);
+
+    let detail = |i: usize| {
+        let row = m.rows.borrow()[i].1.clone();
+        activate(&row);
+        settle();
+        m.detail.borrow().clone().unwrap()
+    };
+    // once more, with what is known of it
+    let d = detail(3);
+    assert!(d.again.is_visible() && d.synced.subtitle().unwrap() == "The file is not there");
+    activate(&d.again);
+    settle();
+    let f = m.form.borrow().clone().unwrap();
+    assert!(says(f.dialog.upcast_ref(), "/home/me/My & Co.kdbx") && f.go.is_sensitive());
+    f.dialog.force_close();
+    spin("closed again", || m.form.borrow().is_none());
+    drop((f, d));
+    let d = detail(0);
+    assert!(!d.again.is_visible());
+    picture("managers-detail");
+    d.sync.emit_clicked();
+    service.told("Sync a");
+    spin("synced", || d.sync.is_sensitive());
+    d.disconnect.emit_clicked();
+    spin("a question", || win.window.visible_dialog().and_downcast::<adw::AlertDialog>().is_some());
+    press(&win.window, "Disconnect");
+    service.told("Disconnect a");
+    write(json!([]));
+    spin("gone", || rows().is_empty() && m.detail.borrow().is_none());
+    spin("nothing is open", || win.window.visible_dialog().is_none());
+
+    // Passwords stops in the middle
+    let f = start("Proton Pass");
+    picture("managers-proton");
+    f.go.emit_clicked();
+    service.told("Connect");
+    service.step("doing", "Getting the tool…");
+    spin("busy again", || says(f.dialog.upcast_ref(), "Getting the tool…"));
+    service.bus.unregister_object(service.id.take().unwrap()).unwrap();
+    service.bus.close_sync(gio::Cancellable::NONE).unwrap();
+    spin("it stopped", || says(f.dialog.upcast_ref(), "Passwords stopped. Try it again"));
+    f.dialog.force_close();
+    settle();
+    std::fs::remove_file(passwords::file()).unwrap();
+    win.window.close();
+}
+
 fn linked(app: &adw::Application) {
     use splash_remote as remote;
     let w = world("linked");
@@ -2785,7 +3046,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 35] = [
+        let scenarios: [(&str, Scenario); 37] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -2806,6 +3067,8 @@ fn main() {
             ("accounts", accounts),
             ("accounts with files", linked),
             ("accounts with calendars", linked_calendars),
+            ("password managers", password_managers),
+            ("the real Passwords", real_passwords),
             ("SplashOS account", splash_account),
             ("new install", new_install),
             ("people", people),

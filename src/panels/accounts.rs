@@ -10,12 +10,14 @@
 //! that are switched on.
 //! Calendars: src/panels/calendars.rs. Calendar shows the ones that are
 //! switched on.
+//! Password managers: src/panels/passwords.rs.
 
 use crate::accounts::{Grant, Store};
 use crate::cloud::{Cloud, Here, Part};
-use crate::gui::{self, Config};
+use crate::gui::{self, ago, next, Config};
 use crate::online::{self, Account, Calendars, Company, YouTube, COMPANIES};
 use crate::panels::calendars;
+use crate::panels::passwords::Managers;
 use crate::panels::users::People;
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -94,6 +96,8 @@ pub struct Accounts {
     pub page: adw::NavigationPage,
     pub splash: Option<Splash>,
     pub people: Rc<People>,
+    /// none without Passwords
+    pub managers: Option<Rc<Managers>>,
     /// the YouTube session Media uses
     pub session: PathBuf,
     store: Store,
@@ -110,22 +114,6 @@ pub struct Accounts {
     syncing: Cell<bool>,
     /// something changed while it was syncing
     again: Cell<bool>,
-}
-
-fn next(title: &str, about: &str) -> adw::ActionRow {
-    let row = adw::ActionRow::builder().title(title).subtitle(about).activatable(true).build();
-    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-    row
-}
-
-fn ago(t: i64) -> String {
-    match (glib::real_time() / 1_000_000 - t).max(0) / 60 {
-        0..=1 => "Just now".into(),
-        m @ 2..=59 => format!("{m} minutes ago"),
-        60..=119 => "An hour ago".into(),
-        m @ 120..=2879 => format!("{} hours ago", m / 60),
-        m => format!("{} days ago", m / 1440),
-    }
 }
 
 impl Splash {
@@ -217,7 +205,7 @@ impl Accounts {
         group.add(&add);
         let page = gui::page("Accounts", &content, None);
         let store = Cloud::new(&*cfg.sys).store;
-        let a = Rc::new_cyclic(|me| Accounts { splash: Splash::new(cfg, me), cfg: cfg.clone(), me: me.clone(), page, people, session: store.session(), store, group: group.clone(), online: RefCell::default(), add, detail: RefCell::default(), adding: RefCell::default(), watch: RefCell::default(), busy: Cell::new(false), syncing: Cell::new(false), again: Cell::new(false) });
+        let a = Rc::new_cyclic(|me| Accounts { splash: Splash::new(cfg, me), cfg: cfg.clone(), me: me.clone(), page, people, managers: Managers::new(cfg), session: store.session(), store, group: group.clone(), online: RefCell::default(), add, detail: RefCell::default(), adding: RefCell::default(), watch: RefCell::default(), busy: Cell::new(false), syncing: Cell::new(false), again: Cell::new(false) });
         if let Some(s) = &a.splash {
             content.add(&s.account.who);
             content.add(&s.manage);
@@ -225,6 +213,9 @@ impl Accounts {
         }
         for g in [&a.people.group, &a.people.login, &group] {
             content.add(g);
+        }
+        if let Some(m) = &a.managers {
+            content.add(&m.group);
         }
         if has_files || has_calendar {
             if let Err(e) = online::tidy(&a.store, &a.accounts()) {
@@ -334,6 +325,9 @@ impl Accounts {
         }
         self.people.refresh();
         self.show_online();
+        if let Some(m) = &self.managers {
+            m.refresh();
+        }
     }
 
     fn accounts(&self) -> Vec<Account> {
@@ -924,25 +918,14 @@ impl Accounts {
     }
 }
 
-/// The logo of a company. Apple's is black or white.
+/// The logo of a company.
 fn logo(c: &Company) -> gtk::Image {
-    let own = |file: &'static [u8]| gio::BytesIcon::new(&glib::Bytes::from_static(file)).upcast::<gio::Icon>();
-    let image = gtk::Image::builder().pixel_size(24).build();
     match c.id {
-        "google" => image.set_from_gicon(&own(include_bytes!("../../data/logos/google.svg"))),
-        "microsoft" => image.set_from_gicon(&own(include_bytes!("../../data/logos/microsoft.svg"))),
-        "apple" => {
-            let show = move |i: &gtk::Image, dark: bool| i.set_from_gicon(&own(if dark { include_bytes!("../../data/logos/apple-dark.svg") } else { include_bytes!("../../data/logos/apple.svg") }));
-            let style = adw::StyleManager::default();
-            show(&image, style.is_dark());
-            let i = image.downgrade();
-            style.connect_dark_notify(move |s| if let Some(i) = i.upgrade() {
-                show(&i, s.is_dark());
-            });
-        }
-        _ => image.set_from_gicon(&remote::kind(c.id).icon()),
+        "google" => gui::logo(include_bytes!("../../data/logos/google.svg"), None),
+        "microsoft" => gui::logo(include_bytes!("../../data/logos/microsoft.svg"), None),
+        "apple" => gui::logo(include_bytes!("../../data/logos/apple.svg"), Some(include_bytes!("../../data/logos/apple-dark.svg"))),
+        _ => gtk::Image::builder().pixel_size(24).gicon(&remote::kind(c.id).icon()).build(),
     }
-    image
 }
 
 fn bars(child: &impl IsA<gtk::Widget>) -> adw::ToolbarView {

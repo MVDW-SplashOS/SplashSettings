@@ -18,6 +18,7 @@ pub mod keys;
 pub mod mouse;
 pub mod displays;
 pub mod network;
+pub mod passwords;
 pub mod notifications;
 pub mod power;
 pub mod privacy;
