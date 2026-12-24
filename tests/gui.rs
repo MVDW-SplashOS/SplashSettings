@@ -1251,8 +1251,15 @@ fn splash_account(app: &adw::Application) {
             let me = |name: &str| Me { name: name.into(), browser: false };
             let other = Session::create(server, &email, "Ann", "a long password", &me("Desktop")).await.unwrap().0;
             let id = other.devices().await.unwrap()[0].id;
-            other.put(&splash_account::sync::apps_of(id), 0, Some(&json!([{"id": "org.example.One", "name": "One & Only"}]))).await.unwrap();
-            Session::sign_in(server, &email, "a long password", &me("Laptop")).await.unwrap()
+            use splash_account::sync::{apps_of, as_value, remember};
+            let had: Vec<_> = [("org.example.One", "One & Only"), ("org.example.Two", "Two"), ("org.example.Three", "Three")].map(|(i, n)| (i.to_string(), n.to_string())).into();
+            other.put(&apps_of(id), 0, Some(&as_value(&had))).await.unwrap();
+            remember(&other, &[], id, &had, &mut Vec::new()).await.unwrap();
+            // this one is new and has nothing yet
+            let s = Session::sign_in(server, &email, "a long password", &me("Laptop")).await.unwrap();
+            let id = s.devices().await.unwrap().iter().find(|d| d.this).unwrap().id;
+            s.put(&apps_of(id), 0, Some(&json!([]))).await.unwrap();
+            s
         }),
         None => Session::from_text(&json!({"server": "http://127.0.0.1:1", "email": "ann@example.org", "name": "Ann", "token": "t", "key": "00".repeat(32)}).to_string()).unwrap(),
     };
@@ -1276,14 +1283,107 @@ fn splash_account(app: &adw::Application) {
     assert!(!s.cloud.syncs(Part::Apps) && s.cloud.syncs(Part::Linked));
     spin("synced again", || s.sync.is_sensitive());
     shot("dialog");
-    s.elsewhere.emit_by_name::<()>("activated", &[]);
-    let end = Instant::now() + Duration::from_millis(if real.is_some() { 1200 } else { 300 });
-    spin("the apps", || Instant::now() > end);
-    shot("elsewhere");
+    // the apps of before; not with the switch off
+    s.mine.emit_by_name::<()>("activated", &[]);
+    settle();
+    assert!(s.offer.borrow().is_none());
+    row.set_active(true);
+    spin("synced with apps", || s.sync.is_sensitive());
+    if real.is_some() {
+        w.slow.on("systemctl --user start --no-block splash-accounts-sync.service", Out::ok(""));
+        s.mine.emit_by_name::<()>("activated", &[]);
+        spin("the question", || s.offer.borrow().as_ref().is_some_and(|o| o.dialog.is_mapped()));
+        shot("reinstall");
+        {
+            let o = s.offer.borrow();
+            let o = o.as_ref().unwrap();
+            assert_eq!((o.apps.len(), o.go.label().as_deref()), (3, Some("Install 3 Apps")));
+            o.apps.iter().find(|a| a.0 == "org.example.Two").unwrap().1.set_active(false);
+            assert_eq!(o.go.label().as_deref(), Some("Install 2 Apps"));
+            o.go.emit_clicked();
+        }
+        spin("it is asked for", || w.slow.ran("systemctl --user start"));
+        let left = glib::MainContext::default().block_on(session.missing()).unwrap().unwrap().apps;
+        assert_eq!(left, [("org.example.Two".to_string(), "Two".to_string())]);
+    }
     s.dialog.force_close();
 
     // signed out, here or from elsewhere
     s.cloud.keep(None).unwrap();
+    win.window.close();
+}
+
+/// A new install: somebody signs in, and is asked for the apps they had.
+fn new_install(app: &adw::Application) {
+    use splash_account::sync::{apps_of, as_value, remember};
+    use splash_account::{Me, Session};
+    let Ok(server) = std::env::var("SPLASH_CLOUD") else { return };
+    let email = format!("new-{}@example.org", glib::real_time());
+    glib::MainContext::default().block_on(async {
+        let old = Session::create(&server, &email, "Ann", "a long password", &Me { name: "Old".into(), browser: false }).await.unwrap().0;
+        let id = old.devices().await.unwrap()[0].id;
+        let had = vec![("org.example.One".to_string(), "One".to_string())];
+        old.put(&apps_of(id), 0, Some(&as_value(&had))).await.unwrap();
+        remember(&old, &[], id, &had, &mut Vec::new()).await.unwrap();
+        // the old install is gone
+        old.sign_out().await.unwrap();
+    });
+    let mut w = world("new-install");
+    w.sys.set_env("SPLASH_ACCOUNT_SERVER", &server);
+    w.slow.on("flatpak list --app --columns=application,name", Out::ok(""));
+    // the real syncing, on the test's computer
+    let (sys, slow) = (w.sys.clone(), w.slow.clone());
+    let spawn: Spawn = Rc::new(move |argv, done| {
+        assert_eq!(argv, ["splash-accounts", "--sync"]);
+        let (cloud, slow) = (splash_settings::cloud::Cloud::new(&*sys), slow.clone());
+        glib::spawn_future_local(async move {
+            splash_settings::cloud::once(&cloud, &*slow, &|_, _| {}).await.unwrap();
+            done(Out::ok(""));
+        });
+    });
+    Rc::get_mut(&mut w.cfg).expect("nobody has it yet").spawn = spawn;
+    let win = open(app, &w, "accounts");
+    let a = win.panel("accounts").get::<Accounts>();
+    let s = a.splash.as_ref().unwrap();
+    let sign_in = || {
+        s.account.ask_sign_in();
+        spin("the sign-in dialog", || win.window.visible_dialog().is_some_and(|d| d.title() == "Sign In"));
+        let d = win.window.visible_dialog().unwrap();
+        let (mut entries, mut buttons) = (Vec::new(), Vec::new());
+        let mut all = vec![d.upcast::<gtk::Widget>()];
+        while let Some(w) = all.pop() {
+            let mut c = w.last_child();
+            while let Some(x) = c {
+                c = x.prev_sibling();
+                all.push(x);
+            }
+            if let Some(e) = w.downcast_ref::<adw::EntryRow>() {
+                entries.push(e.clone());
+            } else if let Some(b) = w.downcast_ref::<gtk::Button>().filter(|b| b.label().as_deref() == Some("Sign In")) {
+                buttons.push(b.clone());
+            }
+        }
+        entries[0].set_text(&email);
+        entries[1].set_text("a long password");
+        buttons[0].emit_clicked();
+    };
+    sign_in();
+    spin("the question", || s.offer.borrow().as_ref().is_some_and(|o| o.dialog.is_mapped()));
+    let o = s.offer.take().unwrap();
+    assert_eq!((o.apps.len(), o.apps[0].0.as_str(), o.go.label().as_deref()), (1, "org.example.One", Some("Install 1 App")));
+    settle();
+    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+        std::thread::sleep(Duration::from_millis(400));
+        settle();
+        let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("new-install.png")).status();
+    }
+    // not now: it does not ask again by itself
+    o.dialog.close();
+    a.sync();
+    spin("synced", || s.sync.is_sensitive());
+    let end = Instant::now() + Duration::from_millis(500);
+    spin("nothing", || Instant::now() > end);
+    assert!(s.offer.borrow().is_none());
     win.window.close();
 }
 
@@ -2161,7 +2261,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 30] = [
+        let scenarios: [(&str, Scenario); 31] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -2179,6 +2279,7 @@ fn main() {
             ("privacy", privacy),
             ("accounts", accounts),
             ("SplashOS account", splash_account),
+            ("new install", new_install),
             ("people", people),
             ("the accounts service", accounts_service),
             ("settings of apps", app_settings),

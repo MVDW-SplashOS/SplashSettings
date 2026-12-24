@@ -32,7 +32,17 @@ pub struct Splash {
     pub parts: Vec<(Part, adw::SwitchRow)>,
     pub now: adw::ActionRow,
     pub sync: gtk::Button,
-    pub elsewhere: adw::ActionRow,
+    pub mine: adw::ActionRow,
+    /// somebody just signed in: their apps are offered after the first sync
+    new: Cell<bool>,
+    pub offer: RefCell<Option<Offer>>,
+}
+
+/// "Reinstall your apps?"
+pub struct Offer {
+    pub dialog: adw::Dialog,
+    pub apps: Vec<(String, gtk::CheckButton)>,
+    pub go: gtk::Button,
 }
 
 pub struct Accounts {
@@ -74,10 +84,11 @@ impl Splash {
             gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
         let a = me.clone();
+        let was = Cell::new(cloud.session().is_some());
         // (not at once: the rows are still busy)
         let changed = Box::new(move |signed_in| {
-            let a = a.clone();
-            glib::idle_add_local_once(move || if let Some(a) = a.upgrade() { a.signed(signed_in) });
+            let (a, new) = (a.clone(), signed_in && !was.replace(signed_in));
+            glib::idle_add_local_once(move || if let Some(a) = a.upgrade() { a.signed(signed_in, new) });
         });
         let account = splash_account::Account::new(Rc::new(Here { cloud: cloud.clone(), sys: cfg.sys.clone(), changed }));
         let manage = gui::group("", "");
@@ -89,7 +100,7 @@ impl Splash {
             let (title, about) = match p {
                 Part::Linked => ("Linked Accounts", "Sign in to Google once, for all your devices"),
                 Part::Settings => ("Settings", "Style, accent color, clock, accessibility and scrolling"),
-                Part::Apps => ("Apps", "Your other devices see which apps are here, and can send new ones"),
+                Part::Apps => ("Apps", "Your account remembers them, and your other devices can send new ones"),
             };
             let row = adw::SwitchRow::builder().title(title).subtitle(about).active(cloud.syncs(p)).build();
             let (cloud, me) = (cloud.clone(), me.clone());
@@ -111,8 +122,8 @@ impl Splash {
         let button = gui::button("Sync Now", "");
         now.add_suffix(&button);
         sync.add(&now);
-        let elsewhere = next("Apps on Your Other Devices", "To install them here too");
-        sync.add(&elsewhere);
+        let mine = next("Reinstall Your Apps", "Apps you had here before, or have on other devices");
+        sync.add(&mine);
 
         let page = adw::PreferencesPage::new();
         page.add(&sync);
@@ -120,7 +131,7 @@ impl Splash {
         page.add(&account.safety);
         let dialog = adw::PreferencesDialog::builder().title("SplashOS Account").content_height(620).build();
         dialog.add(&page);
-        Some(Splash { cloud, account, manage, more, dialog, parts, now, sync: button, elsewhere })
+        Some(Splash { cloud, account, manage, more, dialog, parts, now, sync: button, mine, new: Cell::new(false), offer: RefCell::default() })
     }
 
     fn refresh(&self, busy: bool) {
@@ -208,19 +219,41 @@ impl Accounts {
         s.more.connect_activated(move |_| f());
         let f = press(|a, _| a.sync());
         s.sync.connect_clicked(move |_| f());
-        let f = press(|_, s| elsewhere(s));
-        s.elsewhere.connect_activated(move |_| f());
+        let f = press(|a, _| a.offer(false));
+        s.mine.connect_activated(move |_| f());
     }
 
     /// Somebody signed in to their SplashOS account, or out.
-    fn signed(&self, signed_in: bool) {
+    fn signed(&self, signed_in: bool, new: bool) {
         let Some(s) = &self.splash else { return };
+        s.new.set(new || signed_in && s.new.get());
         if signed_in {
             self.sync();
         } else {
             s.dialog.force_close();
         }
         self.refresh();
+    }
+
+    /// The apps of the account that are not here.
+    pub fn offer(&self, quiet: bool) {
+        if let Some(a) = self.me.upgrade().filter(|a| a.splash.as_ref().is_some_and(|s| s.cloud.syncs(Part::Apps))) {
+            offer(a, quiet);
+        } else if let Some(s) = self.splash.as_ref().filter(|_| !quiet) {
+            gui::toast(&s.mine, "Turn on Apps first");
+        }
+    }
+
+    /// Installs what was sent to this computer. That can take long, so it is
+    /// not a part of Settings, which may be closed.
+    fn install(&self) {
+        let me = self.me.clone();
+        self.cfg.spawn(&["systemctl", "--user", "start", "--no-block", "splash-accounts-sync.service"], move |out| {
+            let Some(a) = me.upgrade() else { return };
+            let Some(s) = &a.splash else { return };
+            let near: &gtk::Widget = if s.mine.is_mapped() { s.mine.upcast_ref() } else { a.page.upcast_ref() };
+            gui::toast(near, if out.ok { "Your apps are being installed" } else { "Your apps are installed the next time this computer syncs" });
+        });
     }
 
     /// Makes this computer the same as the account, when there is one.
@@ -240,6 +273,8 @@ impl Accounts {
             a.refresh();
             if a.again.take() {
                 a.sync();
+            } else if a.splash.as_ref().is_some_and(|s| s.new.take()) {
+                a.offer(true);
             }
         });
     }
@@ -332,48 +367,123 @@ impl Accounts {
     }
 }
 
-/// The apps of the other devices that are not here; the Store installs them.
-fn elsewhere(s: &Splash) {
-    let Some(session) = s.account.session() else { return };
-    let page = adw::PreferencesPage::new();
-    let wait = adw::PreferencesGroup::new();
-    wait.add(&gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).build());
-    page.add(&wait);
-    let title = "Apps on Your Other Devices";
-    let sub = gui::page(title, &page, None);
-    s.dialog.push_subpage(&sub);
+/// Asks which of the apps of the account have to come back. `quiet`: nobody
+/// asked for it, so only when there are any.
+fn offer(a: Rc<Accounts>, quiet: bool) {
+    let Some(session) = a.splash.as_ref().and_then(|s| s.account.session()) else { return };
     glib::spawn_future_local(async move {
-        let all = session.shelves().await;
-        page.remove(&wait);
-        let say = |text: &str| page.add(&gui::group("", text));
-        let all = match all {
-            Ok(all) => all,
-            Err(e) => return say(&e.to_string()),
+        let Some(s) = &a.splash else { return };
+        let missing = match session.missing().await {
+            Ok(m) => m.filter(|m| !m.apps.is_empty()),
+            Err(_) if quiet => return,
+            Err(e) => return gui::toast(&s.mine, &e.to_string()),
         };
-        let here: std::collections::HashSet<String> = all.iter().filter(|s| s.device.this).flat_map(|s| s.apps.iter().map(|a| a.0.clone())).collect();
-        let mut any = false;
-        for shelf in all.iter().filter(|s| !s.device.this) {
-            let new: Vec<_> = shelf.apps.iter().filter(|a| !here.contains(&a.0)).collect();
-            if new.is_empty() {
-                continue;
+        let Some(missing) = missing else {
+            if !quiet {
+                gui::toast(&s.mine, "All your apps are here");
             }
-            any = true;
-            let group = gui::group(&glib::markup_escape_text(&shelf.device.name), "");
-            for (id, name) in new {
-                let row = adw::ActionRow::builder().title(name).subtitle(id).use_markup(false).activatable(true).build();
-                row.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
-                let address = format!("appstream:{id}");
-                row.connect_activated(move |row| {
-                    let window = row.root().and_downcast::<gtk::Window>();
-                    gtk::UriLauncher::new(&address).launch(window.as_ref(), gtk::gio::Cancellable::NONE, |_| {});
+            return;
+        };
+        let group = adw::PreferencesGroup::builder().description("Your account remembers the apps you had. Choose which ones to install on this computer.").build();
+        let all = gui::button("Select None", "flat");
+        group.set_header_suffix(Some(&all));
+        let apps: Vec<_> = missing.apps.iter().map(|(id, name)| {
+            let row = adw::ActionRow::builder().title(name).subtitle(id).use_markup(false).build();
+            let check = gtk::CheckButton::builder().active(true).valign(gtk::Align::Center).build();
+            row.add_prefix(&check);
+            row.set_activatable_widget(Some(&check));
+            let forget = gtk::Button::builder().icon_name("user-trash-symbolic").tooltip_text("Forget This App").valign(gtk::Align::Center).css_classes(["flat"]).build();
+            let (session, id_, r, c, g) = (session.clone(), id.clone(), row.downgrade(), check.clone(), group.downgrade());
+            forget.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                let (session, id, r, c, g, b) = (session.clone(), id_.clone(), r.clone(), c.clone(), g.clone(), b.clone());
+                glib::spawn_future_local(async move {
+                    match session.forget_app(&id).await {
+                        Ok(()) => {
+                            c.set_active(false);
+                            if let (Some(r), Some(g)) = (r.upgrade(), g.upgrade()) {
+                                g.remove(&r);
+                            }
+                        }
+                        Err(e) => {
+                            b.set_sensitive(true);
+                            gui::toast(&b, &e.to_string());
+                        }
+                    }
                 });
-                group.add(&row);
+            });
+            row.add_suffix(&forget);
+            group.add(&row);
+            (id.clone(), check)
+        }).collect();
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+
+        let (later, go) = (gui::button("Not Now", "pill"), gui::button("", "pill"));
+        go.add_css_class("suggested-action");
+        let below = gtk::Box::builder().spacing(12).halign(gtk::Align::Center).margin_top(12).margin_bottom(12).build();
+        below.append(&later);
+        below.append(&go);
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&adw::HeaderBar::new());
+        view.set_content(Some(&page));
+        view.add_bottom_bar(&below);
+        let over = adw::ToastOverlay::new();
+        over.set_child(Some(&view));
+        let dialog = adw::Dialog::builder().title("Reinstall Your Apps?").content_width(480).content_height(560).child(&over).build();
+
+        let checks: Rc<Vec<gtk::CheckButton>> = Rc::new(apps.iter().map(|a| a.1.clone()).collect());
+        let count = {
+            let (go, all, checks) = (go.downgrade(), all.downgrade(), checks.clone());
+            move || {
+                let (Some(go), Some(all)) = (go.upgrade(), all.upgrade()) else { return };
+                let n = checks.iter().filter(|c| c.is_active()).count();
+                go.set_label(&match n {
+                    0 => "Install".into(),
+                    1 => "Install 1 App".into(),
+                    n => format!("Install {n} Apps"),
+                });
+                go.set_sensitive(n > 0);
+                all.set_label(if n > 0 { "Select None" } else { "Select All" });
             }
-            page.add(&group);
+        };
+        count();
+        for c in checks.iter() {
+            let count = count.clone();
+            c.connect_toggled(move |_| count());
         }
-        if !any {
-            say("Every app on your other devices is here too.");
-        }
+        // (not those that were forgotten: they have no window any more)
+        all.connect_clicked(move |_| {
+            let on = !checks.iter().any(|c| c.is_active());
+            checks.iter().filter(|c| c.root().is_some()).for_each(|c| c.set_active(on));
+        });
+        let d = dialog.downgrade();
+        later.connect_clicked(move |_| if let Some(d) = d.upgrade() {
+            d.close();
+        });
+        let (me, d, chosen, device) = (a.me.clone(), dialog.downgrade(), apps.clone(), missing.device);
+        go.connect_clicked(move |go| {
+            go.set_sensitive(false);
+            let ids: Vec<String> = chosen.iter().filter(|c| c.1.is_active()).map(|c| c.0.clone()).collect();
+            let (me, d, session, go) = (me.clone(), d.clone(), session.clone(), go.clone());
+            glib::spawn_future_local(async move {
+                // through the account: what does not work now is tried again later
+                let r = session.send_apps(&ids.iter().map(String::as_str).collect::<Vec<_>>(), device, "").await;
+                let (Some(a), Some(d)) = (me.upgrade(), d.upgrade()) else { return };
+                match r {
+                    Ok(()) => {
+                        d.close();
+                        a.install();
+                    }
+                    Err(e) => {
+                        go.set_sensitive(true);
+                        gui::toast(&go, &e.to_string());
+                    }
+                }
+            });
+        });
+        dialog.present(Some(&a.page));
+        s.offer.replace(Some(Offer { dialog, apps, go }));
     });
 }
 

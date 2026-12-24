@@ -103,6 +103,11 @@ cannot read what is in an account. `src/cloud.rs` is this computer's side:
   makes the linked accounts and the settings in `SETTINGS` the same as in the
   account, tells the other devices which Flatpaks are here, and installs those
   that were sent to this computer. Each of the three has a switch.
+- The account remembers the apps, also after the computer is gone. An app that
+  is installed goes in at once (`splash-accounts-sync.path` watches flatpak);
+  one that is removed goes out, unless another device has it. After signing in
+  Settings asks which ones to install again; it sends them to this computer
+  like any other device would.
 - Two devices changed the same thing: the first one to sync wins.
 - `~/.local/share/splashos/accounts/splashos.json` (mode 0600) has the key of the
   account. Like the Google session it is not encrypted: programs outside a

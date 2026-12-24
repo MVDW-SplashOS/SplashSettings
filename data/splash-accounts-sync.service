@@ -3,6 +3,8 @@ Description=Syncs the SplashOS account
 # not for the login screen, and only when somebody is signed in
 ConditionUser=!@system
 ConditionPathExists=%h/.local/share/splashos/accounts/splashos.json
+# many apps one after another is nothing strange
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

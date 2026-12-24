@@ -1,0 +1,11 @@
+[Unit]
+Description=Remembers new apps in the SplashOS account
+ConditionUser=!@system
+
+[Path]
+# flatpak touches these after every change
+PathChanged=/var/lib/flatpak/.changed
+PathChanged=%h/.local/share/flatpak/.changed
+
+[Install]
+WantedBy=paths.target

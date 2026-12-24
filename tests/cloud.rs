@@ -118,6 +118,39 @@ fn two_computers() {
         a.sync().await.unwrap();
         assert!(sb.shelves().await.unwrap().iter().all(|s| s.device.name != "Laptop"));
 
+        // apps are remembered, longer than the computer: a new install gets them back
+        a.cloud.set_syncs(Part::Apps, true).unwrap();
+        a.sys.first(LIST, Out::ok("org.example.One\tOne\norg.example.Three\tThree\n"));
+        a.sync().await.unwrap();
+        a.cloud.session().unwrap().sign_out().await.unwrap();
+        b.sync().await.unwrap();
+        let n = Computer::new(&dir, "new", &server);
+        n.sys.first(LIST, Out::ok(""));
+        let sn = Session::sign_in(&server, &email, "a long password", &me("New")).await.unwrap();
+        n.cloud.keep(Some(&sn)).unwrap();
+        n.sync().await.unwrap();
+        let m = sn.missing().await.unwrap().unwrap();
+        let ids: Vec<&str> = m.apps.iter().map(|a| a.0.as_str()).collect();
+        assert_eq!(ids, ["org.example.One", "org.example.Three"]);
+        sn.send_apps(&ids, m.device, "").await.unwrap();
+        n.sys.on("flatpak remotes --columns=name,options", Out::ok("splashos\tsystem\n"));
+        for (id, name) in &m.apps {
+            n.sys.on(&format!("flatpak install --noninteractive -y --system --or-update splashos {id}"), Out::ok(""));
+            n.sys.on(&format!("flatpak info {id}"), Out::ok(&format!("\n{name} - It\n")));
+        }
+        n.sync().await.unwrap();
+        assert_eq!(n.said.take(), ["Your Apps Are Installed: One, Three"]);
+        // removed here: only what no other computer has is forgotten
+        n.sys.first(LIST, Out::ok("org.example.One\tOne\norg.example.Three\tThree\n"));
+        n.sync().await.unwrap();
+        n.sys.first(LIST, Out::ok(""));
+        n.sync().await.unwrap();
+        let left: Vec<_> = sn.missing().await.unwrap().unwrap().apps.into_iter().map(|a| a.0).collect();
+        assert_eq!(left, ["org.example.One"]);
+        // the first one was signed out
+        a.cloud.keep(None).unwrap();
+        a.cloud.keep(Some(&sn)).unwrap();
+
         sb.delete("a long password").await.unwrap();
         assert_eq!(a.sync().await, Err(Wrong::SignedOut));
         a.cloud.keep(None).unwrap();

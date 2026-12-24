@@ -3,9 +3,12 @@
 //! SplashKit (`splash-account`), which the website uses too.
 //!
 //! `splash-accounts --sync` runs [`run`] every quarter of an hour
-//! (data/splash-accounts-sync.timer) and when Settings asks. It makes the
-//! linked accounts and some settings the same as in the account, says which
-//! apps are here, and installs apps that were sent to this computer.
+//! (data/splash-accounts-sync.timer), when an app was installed or removed
+//! (splash-accounts-sync.path) and when Settings asks. It makes the linked
+//! accounts and some settings the same as in the account, says which apps are
+//! here, and installs apps that were sent to this computer. The account keeps
+//! the list of apps, so a new install can have them back: Settings asks after
+//! signing in, and sends them to the computer it is on.
 //!
 //! In `~/.local/share/splashos/accounts`, only for the user:
 //! - `splashos.json`: who is signed in, with the key of the account
@@ -17,8 +20,8 @@ use crate::appsettings::{read_values, write_value, Dirs};
 use crate::sys::{RealSys, Sys};
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use serde_json::{json, Map, Value};
-use splash_account::sync::{self, Memory, Thing};
+use serde_json::{Map, Value};
+use splash_account::sync::{self, App, Memory, Thing};
 use splash_account::{Host, Me, Session, Wrong};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -212,17 +215,16 @@ fn settings() -> Vec<Thing> {
     all
 }
 
-/// Only this computer writes it.
-fn apps(sys: &dyn Sys, device: i64) -> Option<Thing> {
+/// The apps that are here. None: flatpak does not say.
+fn apps(sys: &dyn Sys) -> Option<Vec<App>> {
     let out = sys.run("flatpak", &["list", "--app", "--columns=application,name"]);
     if !out.ok {
         return None;
     }
-    let mut all: Vec<(&str, &str)> = out.stdout.lines().filter_map(|l| l.trim().split_once('\t')).filter(|(id, _)| gio::Application::id_is_valid(id)).collect();
+    let mut all: Vec<App> = out.stdout.lines().filter_map(|l| l.trim().split_once('\t')).filter(|(id, _)| gio::Application::id_is_valid(id)).map(|(id, name)| (id.into(), name.into())).collect();
     all.sort();
-    all.dedup();
-    let list = Value::Array(all.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect());
-    Some(Thing { name: sync::apps_of(device), get: Box::new(move || Some(list.clone())), set: Box::new(|_| {}) })
+    all.dedup_by(|a, b| a.0 == b.0);
+    Some(all)
 }
 
 /// From the first place that has it.
@@ -260,8 +262,18 @@ fn only_one(dir: &Path) -> Option<std::fs::File> {
 
 /// Everything, once. `say` shows a notification.
 pub async fn once(cloud: &Cloud, sys: &dyn Sys, say: &dyn Fn(&str, &str)) -> Result<(), Wrong> {
-    let Some(session) = cloud.session() else { return Ok(()) };
-    let Some(_only) = only_one(&cloud.store.0) else { return Ok(()) };
+    let Some(_only) = cloud.session().and_then(|_| only_one(&cloud.store.0)) else { return Ok(()) };
+    // the apps it installed belong in the account too, and the path unit does
+    // not see what happens while this runs
+    if pass(cloud, sys, say).await? {
+        pass(cloud, sys, say).await?;
+    }
+    Ok(())
+}
+
+/// Was something installed?
+async fn pass(cloud: &Cloud, sys: &dyn Sys, say: &dyn Fn(&str, &str)) -> Result<bool, Wrong> {
+    let Some(session) = cloud.session() else { return Ok(false) };
     // it may have been signed out while waiting; then nothing is written
     let kept = |file: &Map<String, Value>| {
         if cloud.session().as_ref().is_some_and(|s| *s == session) {
@@ -285,32 +297,49 @@ pub async fn once(cloud: &Cloud, sys: &dyn Sys, say: &dyn Fn(&str, &str)) -> Res
         things.extend(settings());
     }
     let shares = cloud.syncs(Part::Apps);
-    match shares {
-        true => things.extend(apps(sys, device)),
-        false => things.push(Thing { name: sync::apps_of(device), get: Box::new(|| None), set: Box::new(|_| {}) }),
+    let here = if shares { apps(sys) } else { None };
+    if !shares || here.is_some() {
+        // only this computer writes it
+        let list = here.as_deref().map(sync::as_value);
+        things.push(Thing { name: sync::apps_of(device), get: Box::new(move || list.clone()), set: Box::new(|_| {}) });
     }
     let mut memory: Memory = file.get("memory").and_then(Value::as_object).cloned().unwrap_or_default();
     let done = sync::sync(&session, &things, &mut memory).await;
     gio::Settings::sync();
     // also what went well before it went wrong
     file.insert("memory".into(), memory.into());
+    if let (Ok(items), Some(here)) = (&done, &here) {
+        let mut before: Vec<String> = file.get("apps").and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+        if let Err(e) = sync::remember(&session, items, device, here, &mut before).await {
+            // the next time
+            eprintln!("splash-accounts: {e}");
+        }
+        file.insert("apps".into(), before.into());
+    }
     if done.is_ok() {
         file.insert("when".into(), (glib::real_time() / 1_000_000).into());
     }
     kept(&file);
     let items = done?;
     if !shares {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut tries = file.get("tries").and_then(Value::as_object).cloned().unwrap_or_default();
     let sent = sync::for_device(&items, device);
+    // those this computer asked for itself, told all at once
+    let mut back = Vec::new();
+    let mut installed = false;
     for s in &sent {
-        let from = if s.from.is_empty() { "another device" } else { &s.from };
+        let from = &s.from;
         match install(sys, &s.app) {
             Ok(()) => {
+                installed = true;
                 let name = sys.run("flatpak", &["info", &s.app]).stdout.lines().find(|l| !l.trim().is_empty()).map_or(s.app.clone(), |l| l.split(" - ").next().unwrap_or(l).trim().into());
-                say(&format!("{name} Is Installed"), &format!("It was sent from {from}."));
+                match from.is_empty() {
+                    true => back.push(name),
+                    false => say(&format!("{name} Is Installed"), &format!("It was sent from {from}.")),
+                }
             }
             Err(e) => {
                 eprintln!("splash-accounts: {}: {e}", s.app);
@@ -319,18 +348,25 @@ pub async fn once(cloud: &Cloud, sys: &dyn Sys, say: &dyn Fn(&str, &str)) -> Res
                 if n < TRIES {
                     continue;
                 }
-                say("An App Could Not Be Installed", &format!("{} was sent from {from}. Try it in the Store.", s.app));
+                say("An App Could Not Be Installed", &match from.is_empty() {
+                    true => format!("Try {} in the Store.", s.app),
+                    false => format!("{} was sent from {from}. Try it in the Store.", s.app),
+                });
             }
         }
         tries.remove(&s.app);
         session.received(s).await?;
     }
+    match &back[..] {
+        [] => {}
+        [one] => say(&format!("{one} Is Installed"), "It is back on this computer."),
+        all => say("Your Apps Are Installed", &all.join(", ")),
+    }
     let old = file.insert("tries".into(), tries.clone().into());
     if old != Some(tries.into()) {
         kept(&file);
     }
-    // what is new here is in the list the next time
-    Ok(())
+    Ok(installed)
 }
 
 pub fn run() -> glib::ExitCode {
