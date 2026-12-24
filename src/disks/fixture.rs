@@ -53,7 +53,7 @@ impl Computer {
 }
 
 pub const CMDLINE: &str = "root=UUID=uuid-nvme0n1p3 ro quiet";
-pub const DF: &str = "       Used Mounted on\n10000000000 /var\n1000000000 /run/media/me/My Stick\n";
+pub const DF: &str = "       Used       Avail Mounted on\n10000000000 90000000000 /var\n1000000000  7500000000 /run/media/me/My Stick\n";
 const M: u64 = 1 << 20;
 const G: u64 = 1 << 30;
 

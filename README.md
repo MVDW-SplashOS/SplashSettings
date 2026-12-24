@@ -18,7 +18,7 @@ desktop, so it doesn't use GNOME Settings.
 | Accessibility | text and pointer size, contrast, animations (`gsettings`) |
 | Desktop | the icons on the desktop, declared by SplashShell (`com.splashos.Shell`, see below) |
 | Devices | `/sys` and udev, `modprobe -R`, `modinfo` and the kernel log, `splash-devices` (below) |
-| Disks | udisks2 over D-Bus, `df` (below) |
+| Storage | udisks2 over D-Bus, `df` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
 | Accounts | who can log in and automatic login, `splash-users` (below); Google, for YouTube in Media: Surf shows Google's sign-in page; accounts with files, through `rclone` |
@@ -26,6 +26,9 @@ desktop, so it doesn't use GNOME Settings.
 | Registry | only with Advanced Settings on: every setting in a tree, through [`registry`](https://github.com/MVDW-SplashOS/registry) |
 | About | `hostnamectl`, `/proc` |
 | Apps | the settings other apps declare (below) |
+
+The sidebar has System Update at the top and the other pages under headings:
+`category` in `src/panels/mod.rs` says which, `all` there has the order.
 
 The **Advanced Settings** switch below the sidebar changes the view
 (`src/advanced.rs`; off at first, kept in
@@ -177,9 +180,13 @@ Graphics cards and disk controllers keep their driver: the screen and the
 system depend on them. `splashos.devices=all` ignores the choices too.
 `splash-devices restart KEY` stops a driver and starts it again.
 
-## Disks
+## Storage
 
-The Disks page (`src/disks.rs`) shows every disk with its volumes, and mounts,
+The Storage page (`src/disks.rs`, `disks` for `splash-settings`) shows every
+disk with its volumes: the total size, what is used and free, and per volume a
+bar with how full it is, as `df` counts it (what the file system keeps for
+itself is not free). Of volumes that are not mounted, and of the system's own
+(it is below an overlay), that is unknown and grey. The page also mounts,
 renames, checks, formats, deletes and creates them, erases whole disks and
 ejects them. udisks2 does the work, so there is no root helper: a USB stick
 needs no password, a disk in the computer does. Only the file systems whose
@@ -250,7 +257,7 @@ cargo test --offline --lib
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a cargo test --offline --test gui
 ```
 
-`tests/disks_live.rs` runs the Disks page's steps against the real udisks, on
+`tests/disks_live.rs` runs the Storage page's steps against the real udisks, on
 a disk image it makes itself, so it needs no password:
 
 ```sh

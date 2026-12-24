@@ -19,6 +19,8 @@ const TIB2: u64 = 2 << 40;
 /// Between a file system and the end of its partition, while that shrinks:
 /// the end may be put a little elsewhere than asked.
 const MARGIN: u64 = 4 * MIB;
+/// With this much free a volume is not called almost full, however large it is.
+const PLENTY: u64 = 50_000_000_000;
 /// Why the volumes that are mounted for the system are locked.
 const RUNNING: &str = "SplashOS is using it";
 const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
@@ -138,6 +140,9 @@ pub struct Volume {
     pub unlocked: bool,
     /// bytes in use, while mounted
     pub used: Option<u64>,
+    /// bytes that files can still take, while mounted. Less than what is not
+    /// in use: the file system keeps some for itself
+    pub left: Option<u64>,
     pub role: Option<Role>,
     /// firmware's and other systems' small ones
     pub hidden: bool,
@@ -183,6 +188,38 @@ pub struct Disk {
     pub image: bool,
     /// why it cannot be erased
     pub locked: Option<&'static str>,
+}
+
+/// What the bytes of a disk are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Space {
+    pub used: u64,
+    pub left: u64,
+    /// in volumes that are not mounted
+    pub unknown: u64,
+    /// in no volume
+    pub unassigned: u64,
+}
+
+impl Disk {
+    pub fn space(&self) -> Space {
+        let mut s = Space::default();
+        for p in &self.parts {
+            match p {
+                Part::Volume(v) if v.container => {}
+                Part::Volume(v) => match (v.used, v.left) {
+                    (Some(u), Some(l)) => {
+                        // (a btrfs over several partitions tells of all of them)
+                        s.used += u.min(v.size);
+                        s.left += l.min(v.size.saturating_sub(u));
+                    }
+                    _ => s.unknown += v.size,
+                },
+                Part::Free { size, .. } => s.unassigned += size,
+            }
+        }
+        s
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,10 +291,21 @@ impl Volume {
             ("", _) => "Not formatted",
             (fs, _) => fs,
         };
-        match self.used {
-            Some(u) => format!("{fs} · {} of {} used", size(u), size(self.size)),
-            None => format!("{fs} · {}", size(self.size)),
+        match (self.used, self.left) {
+            (Some(u), Some(l)) => format!("{fs} · {} of {} used, {} free", size(u), size(self.size), size(l)),
+            _ if self.filesystem && self.mounts.is_empty() && self.locked.is_none() => format!("{fs} · {} · Not mounted", size(self.size)),
+            _ => format!("{fs} · {}", size(self.size)),
         }
+    }
+
+    /// How full it is for files, from 0 to 1; as `df` counts it.
+    pub fn full(&self) -> Option<f64> {
+        let (used, left) = (self.used?, self.left?);
+        (used + left > 0).then(|| used as f64 / (used + left) as f64)
+    }
+
+    pub fn almost_full(&self) -> bool {
+        self.full().is_some_and(|f| f >= 0.9) && self.left.is_some_and(|l| l < PLENTY)
     }
 
     pub fn can_check(&self) -> bool {
@@ -673,6 +721,7 @@ fn volume(path: &str, o: &Object) -> Volume {
         inside: vec![],
         unlocked: false,
         used: None,
+        left: None,
         role,
         hidden: o.is("Block", "HintIgnore") || kind == BIOS_BOOT || matches!(role, Some(Role::Logs | Role::BootManager | Role::Efi)),
         locked: None,
@@ -789,12 +838,17 @@ fn usage(sys: &dyn Sys, disks: &mut [Disk]) {
     if mounts.is_empty() {
         return;
     }
-    let args: Vec<&str> = ["-B1", "--output=used,target", "--"].into_iter().chain(mounts.iter().map(String::as_str)).collect();
+    let args: Vec<&str> = ["-B1", "--output=used,avail,target", "--"].into_iter().chain(mounts.iter().map(String::as_str)).collect();
     // (one that fails does not stop the others)
-    let used: HashMap<String, u64> = sys.run("df", &args).stdout.lines().filter_map(|l| l.trim().split_once(' ')).filter_map(|(u, t)| Some((t.trim().to_string(), u.parse().ok()?))).collect();
+    let line = |l: &str| {
+        let (used, rest) = l.trim().split_once(' ')?;
+        let (left, target) = rest.trim().split_once(' ')?;
+        Some((target.trim().to_string(), (used.parse().ok()?, left.parse().ok()?)))
+    };
+    let space: HashMap<String, (u64, u64)> = sys.run("df", &args).stdout.lines().filter_map(line).collect();
     for p in disks.iter_mut().flat_map(|d| d.parts.iter_mut()) {
         if let Part::Volume(v) = p {
-            v.used = v.mounts.first().and_then(|m| used.get(m)).copied();
+            (v.used, v.left) = v.mounts.first().and_then(|m| space.get(m)).copied().unzip();
         }
     }
 }

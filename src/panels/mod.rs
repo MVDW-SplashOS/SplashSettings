@@ -1,4 +1,4 @@
-//! The panels, in sidebar order.
+//! The panels, in sidebar order, and the headings above them.
 
 pub mod about;
 pub mod accessibility;
@@ -65,6 +65,19 @@ pub fn is_advanced(id: &str) -> bool {
     id == "registry"
 }
 
+/// The heading a panel is under in the sidebar; empty: none, at the top.
+pub fn category(id: &str) -> &'static str {
+    match id {
+        "updates" => "",
+        "network" | "bluetooth" => "Connections",
+        "displays" | "sound" | "mouse" | "keyboard" | "power" | "disks" | "devices" => "Hardware",
+        "appearance" | "desktop" | "notifications" | "accessibility" => "Personalization",
+        "accounts" | "privacy" => "Accounts & Privacy",
+        _ if id.starts_with(APP_PREFIX) => "Apps",
+        _ => "System",
+    }
+}
+
 /// The prefix of the panels of apps.
 pub const APP_PREFIX: &str = "app/";
 
@@ -89,23 +102,23 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     let registry = registry::Registry::new(cfg);
     let about = about::About::new(cfg);
     let mut all = vec![
+        panel("updates", "System Update", "software-update-available-symbolic", up.page.clone(), up, updates::Updates::refresh),
         panel("network", "Wi-Fi & Network", "network-wireless-symbolic", net.page.clone(), net, network::Network::refresh),
         panel("bluetooth", "Bluetooth", "bluetooth-active-symbolic", bt.page.clone(), bt, bluetooth::Bluetooth::refresh),
         panel("displays", "Displays", "video-display-symbolic", displays.page.clone(), displays, displays::Displays::refresh),
-        panel("power", "Power", "battery-good-symbolic", power.page.clone(), power, power::Power::refresh),
         panel("sound", "Sound", "audio-volume-high-symbolic", snd.page.clone(), snd, sound::Sound::refresh),
         panel("mouse", "Mouse & Touchpad", "input-mouse-symbolic", mouse.page.clone(), mouse, mouse::Mouse::refresh),
         panel("keyboard", "Keyboard", "input-keyboard-symbolic", keys.page.clone(), keys, keyboard::Keyboard::refresh),
+        panel("power", "Power", "battery-good-symbolic", power.page.clone(), power, power::Power::refresh),
+        panel("disks", "Storage", "drive-harddisk-symbolic", disks.page.clone(), disks, disks::Disks::refresh),
+        panel("devices", "Devices", "preferences-system-devices-symbolic", devices.page.clone(), devices, devices::Devices::refresh),
         panel("appearance", "Appearance", "applications-graphics-symbolic", look.page.clone(), look, appearance::Appearance::refresh),
         panel("notifications", "Notifications", "preferences-system-notifications-symbolic", notes.page.clone(), notes, notifications::Notifications::refresh),
-        panel("defaults", "Default Apps", "starred-symbolic", defaults.page.clone(), defaults, defaults::Defaults::refresh),
         panel("accessibility", "Accessibility", "preferences-desktop-accessibility-symbolic", access.page.clone(), access, accessibility::Accessibility::refresh),
         panel("accounts", "Accounts", "avatar-default-symbolic", accounts.page.clone(), accounts, accounts::Accounts::refresh),
-        panel("devices", "Devices", "preferences-system-devices-symbolic", devices.page.clone(), devices, devices::Devices::refresh),
-        panel("disks", "Disks", "drive-harddisk-symbolic", disks.page.clone(), disks, disks::Disks::refresh),
-        panel("datetime", "Date & Time", "preferences-system-time-symbolic", time.page.clone(), time, datetime::DateTime::refresh),
-        panel("updates", "System Update", "software-update-available-symbolic", up.page.clone(), up, updates::Updates::refresh),
         panel("privacy", "Privacy", "preferences-system-privacy-symbolic", privacy.page.clone(), privacy, privacy::Privacy::refresh),
+        panel("defaults", "Default Apps", "starred-symbolic", defaults.page.clone(), defaults, defaults::Defaults::refresh),
+        panel("datetime", "Date & Time", "preferences-system-time-symbolic", time.page.clone(), time, datetime::DateTime::refresh),
         panel("registry", "Registry", "preferences-other-symbolic", registry.page.clone(), registry, registry::Registry::refresh),
         panel("about", "About", "help-about-symbolic", about.page.clone(), about, about::About::refresh),
     ];
@@ -114,7 +127,7 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
         let after = all.iter().position(|p| p.id == "appearance").map_or(all.len(), |i| i + 1);
         all.insert(after, declared("desktop".into(), desktop));
     }
-    // then the apps, under their own heading
+    // then the apps
     all.extend(apps::all(cfg).into_iter().map(|a| declared(format!("{APP_PREFIX}{}", a.app.id), a)));
     all
 }

@@ -32,7 +32,7 @@ fn what_there_is() {
     assert_eq!((data.title().as_str(), data.used), ("Your Files and Apps", Some(10_000_000_000)));
     let stick = vol(&all[3], "sda1");
     assert_eq!((stick.title().as_str(), stick.mounts.as_slice()), ("My Stick", ["/run/media/me/My Stick".to_string()].as_slice()));
-    assert_eq!(stick.about(), "FAT · 1.0 GB of 8.6 GB used");
+    assert_eq!(stick.about(), "FAT · 1.0 GB of 8.6 GB used, 7.5 GB free");
     // a file system without partitions
     assert!(matches!(&all[2].parts[..], [Part::Volume(v)] if !v.partition));
     // the space that is left
@@ -40,6 +40,29 @@ fn what_there_is() {
     assert_eq!(free, [0, 160], "half a GB after the first, and the end");
     assert!(matches!(all[3].parts[1], Part::Free { offset, size } if offset == MIB + (8 << 30) && offset + size == 16 << 30));
     assert!(all[1].parts.is_empty());
+}
+
+#[test]
+fn how_full() {
+    const GB: u64 = 1_000_000_000;
+    let ssd = disk(&computer(), "nvme0n1");
+    let data = vol(&ssd, "nvme0n1p4");
+    assert_eq!((data.full(), data.almost_full()), (Some(0.1), false));
+    let s = ssd.space();
+    assert_eq!((s.used, s.left), (10 * GB, 90 * GB));
+    // the EFI partition is mounted, and df has nothing about it
+    assert_eq!((s.unknown >> 20, s.unassigned >> 30), (512 + ((8 + 30 + 200) << 10), 161), "with the half before the boot manager");
+    let debian = vol(&ssd, "nvme0n1p5");
+    assert_eq!((debian.full(), debian.about().as_str()), (None, "ext4 · 214.7 GB · Not mounted"));
+    assert_eq!(vol(&ssd, "nvme0n1p3").about(), "ext4 · 32.2 GB", "SplashOS runs from it");
+    let with = |used, left| Volume { used: Some(used), left: Some(left), ..data.clone() };
+    assert!(with(95 * GB, 5 * GB).almost_full() && with(GB, 0).almost_full());
+    assert!(!with(8000 * GB, 200 * GB).almost_full(), "there is plenty");
+    assert_eq!(with(0, 0).full(), None);
+    // more than there can be
+    let two = Disk { parts: vec![Part::Volume(with(900 * GB, 900 * GB))], ..ssd };
+    assert_eq!(two.space(), Space { used: data.size, ..Space::default() });
+    assert_eq!(disk(&computer(), "sdb").space(), Space::default());
 }
 
 #[test]

@@ -117,7 +117,7 @@ impl Disks {
     pub fn new(cfg: &Rc<Config>) -> Rc<Disks> {
         let content = adw::PreferencesPage::new();
         let banner = adw::Banner::new("");
-        let page = gui::page("Disks", &content, Some(banner.upcast_ref()));
+        let page = gui::page("Storage", &content, Some(banner.upcast_ref()));
         let d = Rc::new_cyclic(|me| Disks {
             cfg: cfg.clone(),
             me: me.clone(),
@@ -256,12 +256,16 @@ impl Disks {
     }
 
     fn volume(&self, d: &Disk, v: &Volume, advanced: bool) -> VolumeRow {
-        let row = adw::ExpanderRow::builder().title(glib::markup_escape_text(&v.title())).subtitle(glib::markup_escape_text(&v.about())).build();
+        let about = if v.almost_full() { format!("Almost full · {}", v.about()) } else { v.about() };
+        let row = adw::ExpanderRow::builder().title(glib::markup_escape_text(&v.title())).subtitle(glib::markup_escape_text(&about)).build();
         row.add_prefix(&gtk::Image::from_icon_name(if d.removable { "drive-removable-media-symbolic" } else { "drive-harddisk-symbolic" }));
         if v.locked.is_some() {
             let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
             lock.set_tooltip_text(Some("Protected"));
             row.add_suffix(&lock);
+        }
+        if let Some(full) = v.full() {
+            row.add_suffix(&gauge(full, v.almost_full()));
         }
         row.set_expanded(self.open.borrow().contains(&v.path));
         let (open, path) = (self.open.clone(), v.path.clone());
@@ -591,19 +595,84 @@ fn problem_label() -> gtk::Label {
     gtk::Label::builder().wrap(true).css_classes(["dim-label", "caption"]).build()
 }
 
-/// The disk as a bar: the volumes in their order, dark where they are full.
+/// What a piece of a bar stands for.
+#[derive(Clone, Copy, PartialEq)]
+enum Ink {
+    Used,
+    Left,
+    Unknown,
+    Unassigned,
+}
+
+impl Ink {
+    fn set(self, w: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
+        let c = w.color();
+        let (r, g, b) = (c.red().into(), c.green().into(), c.blue().into());
+        match self {
+            Ink::Used => cr.set_source_rgba(r, g, b, 1.0),
+            Ink::Left => cr.set_source_rgba(r, g, b, 0.3),
+            // grey: nobody knows how full it is
+            Ink::Unknown => cr.set_source_rgba(0.5, 0.5, 0.5, 0.6),
+            Ink::Unassigned => cr.set_source_rgba(0.5, 0.5, 0.5, 0.2),
+        }
+    }
+}
+
+/// Everything drawn after it stays within a bar with round ends.
+fn round(cr: &gtk::cairo::Context, width: f64, height: f64) {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let r = (height / 2.0).min(width / 2.0);
+    cr.new_path();
+    cr.arc(r, r, r, FRAC_PI_2, PI + FRAC_PI_2);
+    cr.arc(width - r, r, r, -FRAC_PI_2, FRAC_PI_2);
+    cr.close_path();
+    cr.clip();
+}
+
+/// How full a volume is: a bar and the number.
+fn gauge(full: f64, almost: bool) -> gtk::Box {
+    let full = full.clamp(0.0, 1.0);
+    let bar = gtk::DrawingArea::builder().content_width(110).content_height(8).valign(gtk::Align::Center).accessible_role(gtk::AccessibleRole::Presentation).build();
+    bar.add_css_class("accent");
+    bar.set_draw_func(move |w, cr, width, height| {
+        let (width, height) = (f64::from(width), f64::from(height));
+        round(cr, width, height);
+        for (ink, wide) in [(Ink::Left, width), (Ink::Used, width * full)] {
+            match almost {
+                // (the theme's colour for warnings is for text: brown as a bar)
+                true => cr.set_source_rgba(1.0, 0.47, 0.0, if ink == Ink::Used { 1.0 } else { 0.3 }),
+                false => ink.set(w, cr),
+            }
+            cr.rectangle(0.0, 0.0, wide, height);
+            let _ = cr.fill();
+        }
+    });
+    // up, as df does: 100 % is full
+    let number = gtk::Label::builder().label(format!("{:.0} %", (full * 100.0).ceil())).width_chars(5).xalign(1.0).css_classes(["numeric"]).build();
+    let both = gtk::Box::builder().spacing(6).valign(gtk::Align::Center).build();
+    both.append(&bar);
+    both.append(&number);
+    both
+}
+
+/// The disk as a bar, the volumes in their order, with what its colours are
+/// and how much there is of each.
 fn map(d: &Disk) -> adw::PreferencesRow {
     let total = d.size.max(1) as f64;
-    let parts: Vec<(f64, Option<f64>)> = d
+    // each with its share of the disk and how much of it is in use
+    let parts: Vec<(f64, Ink, f64)> = d
         .parts
         .iter()
         .filter_map(|p| match p {
             Part::Volume(v) if v.container => None,
-            Part::Volume(v) => Some((v.size as f64 / total, Some(v.used.map_or(0.0, |u| u as f64 / v.size.max(1) as f64)))),
-            Part::Free { size, .. } => Some((*size as f64 / total, None)),
+            Part::Volume(v) => Some(match v.used {
+                Some(u) => (v.size as f64 / total, Ink::Left, u as f64 / v.size.max(1) as f64),
+                None => (v.size as f64 / total, Ink::Unknown, 0.0),
+            }),
+            Part::Free { size, .. } => Some((*size as f64 / total, Ink::Unassigned, 0.0)),
         })
         .collect();
-    let bar = gtk::DrawingArea::builder().content_height(14).hexpand(true).margin_top(14).margin_bottom(14).margin_start(14).margin_end(14).accessible_role(gtk::AccessibleRole::Img).build();
+    let bar = gtk::DrawingArea::builder().content_height(16).hexpand(true).accessible_role(gtk::AccessibleRole::Img).build();
     let text: Vec<String> = d.volumes().filter(|v| !v.container).map(|v| format!("{}, {}", v.title(), v.about())).collect();
     bar.update_property(&[gtk::accessible::Property::Label(&text.join("; "))]);
     // the colour to draw in
@@ -611,27 +680,60 @@ fn map(d: &Disk) -> adw::PreferencesRow {
     bar.set_draw_func(move |w, cr, width, height| {
         const GAP: f64 = 2.0;
         const LEAST: f64 = 4.0;
-        let (c, h) = (w.color(), f64::from(height));
+        let h = f64::from(height);
+        round(cr, width.into(), h);
         // small ones can be seen too: the others share what is left
         let room = (f64::from(width) - GAP * (parts.len() as f64 - 1.0) - LEAST * parts.len() as f64).max(0.0);
         let sum: f64 = parts.iter().map(|p| p.0).sum::<f64>().max(f64::MIN_POSITIVE);
         let mut x = 0.0;
-        for (share, used) in &parts {
+        for (share, ink, used) in &parts {
             let wide = LEAST + room * share / sum;
-            let fill = |wide: f64, alpha: f64| {
-                cr.set_source_rgba(c.red().into(), c.green().into(), c.blue().into(), alpha);
+            for (ink, wide) in [(*ink, wide), (Ink::Used, wide * used.clamp(0.0, 1.0))] {
+                ink.set(w, cr);
                 cr.rectangle(x, 0.0, wide, h);
                 let _ = cr.fill();
-            };
-            match used {
-                Some(u) => {
-                    fill(wide, 0.35);
-                    fill(wide * u.clamp(0.0, 1.0), 0.65);
-                }
-                None => fill(wide, 0.1),
             }
             x += wide + GAP;
         }
     });
-    adw::PreferencesRow::builder().activatable(false).focusable(false).child(&bar).build()
+    let figures = gtk::Box::builder().spacing(12).homogeneous(true).build();
+    for (name, ink, bytes) in figures_of(d) {
+        let figure = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let label = |text: &str, class: &str| gtk::Label::builder().label(text).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes([class]).build();
+        figure.append(&label(&disks::size(bytes), "heading"));
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        if let Some(ink) = ink {
+            let dot = gtk::DrawingArea::builder().content_width(8).content_height(8).valign(gtk::Align::Center).css_classes(["accent"]).accessible_role(gtk::AccessibleRole::Presentation).build();
+            dot.set_draw_func(move |w, cr, width, height| {
+                round(cr, width.into(), height.into());
+                ink.set(w, cr);
+                let _ = cr.paint();
+            });
+            line.append(&dot);
+        }
+        let name_label = label(name, "caption");
+        name_label.add_css_class("dim-label");
+        line.append(&name_label);
+        figure.append(&line);
+        figure.set_tooltip_text(match ink {
+            Some(Ink::Unknown) => Some("In volumes that are not mounted, and in SplashOS itself: how full those are cannot be seen"),
+            Some(Ink::Unassigned) => Some("In no volume"),
+            _ => None,
+        });
+        figures.append(&figure);
+    }
+    let all = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_top(14).margin_bottom(14).margin_start(14).margin_end(14).build();
+    all.append(&bar);
+    all.append(&figures);
+    adw::PreferencesRow::builder().activatable(false).focusable(false).child(&all).build()
+}
+
+/// The numbers below the bar, without those that are nothing.
+fn figures_of(d: &Disk) -> Vec<(&'static str, Option<Ink>, u64)> {
+    let s = d.space();
+    let known = s.used + s.left > 0;
+    let mut all = vec![("Total", None, d.size)];
+    all.extend(known.then_some([("Used", Some(Ink::Used), s.used), ("Free", Some(Ink::Left), s.left)]).into_iter().flatten());
+    all.extend([("Unknown", Some(Ink::Unknown), s.unknown), ("Unassigned", Some(Ink::Unassigned), s.unassigned)].into_iter().filter(|f| f.2 > 0));
+    all
 }

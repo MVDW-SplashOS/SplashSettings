@@ -692,6 +692,45 @@ fn drivers(app: &adw::Application) {
     win.window.close();
 }
 
+/// What the labels below `w` say, from the top.
+fn texts(w: &gtk::Widget) -> Vec<String> {
+    let mut all: Vec<String> = w.downcast_ref::<gtk::Label>().map(|l| l.text().to_string()).into_iter().collect();
+    let mut c = w.first_child();
+    while let Some(x) = c {
+        all.extend(texts(&x));
+        c = x.next_sibling();
+    }
+    all
+}
+
+fn sidebar(app: &adw::Application) {
+    let w = world("sidebar");
+    let win = open(app, &w, "network");
+    let headings = || {
+        let rows: Vec<gtk::ListBoxRow> = (0..).map_while(|i| win.sidebar.row_at_index(i)).filter(|r| r.is_visible()).collect();
+        rows.iter().filter_map(|r| Some((r.header()?.downcast::<gtk::Label>().ok()?.text().to_string(), win.panels[r.index() as usize].id.clone()))).collect::<Vec<_>>()
+    };
+    settle();
+    let shown = headings();
+    let names: Vec<&str> = shown.iter().map(|h| h.0.as_str()).filter(|n| *n != "Apps").collect();
+    assert_eq!(names, ["Connections", "Hardware", "Personalization", "Accounts & Privacy", "System"], "each once");
+    assert_eq!(win.panels[0].id, "updates", "at the top, without a heading");
+    assert!(shown.contains(&("Connections".into(), "network".into())));
+    // the last page is below the edge
+    let last = win.sidebar.row_at_index(win.panels.iter().position(|p| p.id == "about").unwrap() as i32).unwrap();
+    let scroller = win.sidebar.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>().unwrap();
+    let in_sight = || last.compute_bounds(&scroller).is_some_and(|b| b.y() >= 0.0 && b.y() + b.height() <= scroller.height() as f32);
+    assert!(!in_sight());
+    win.show("about");
+    spin("scrolled to it", in_sight);
+    // a page that goes away takes no heading with it
+    w.cfg.advanced.set(false);
+    settle();
+    assert_eq!(headings(), shown);
+    win.window.close();
+    settle();
+}
+
 fn disks(app: &adw::Application) {
     use disk_fixture::{computer, Computer, CMDLINE, DF};
     use splash_settings::panels::disks::{Disks, VolumeRow};
@@ -724,6 +763,12 @@ fn disks(app: &adw::Application) {
     assert_eq!(actions("/dev/nvme0n1p5"), ["mount", "rename", "check", "resize", "format", "delete"]);
     assert_eq!(actions("/dev/sda1"), ["open", "unmount", "rename", "check", "format", "delete"]);
     assert!(w.udisks.calls.borrow().is_empty(), "showing changes nothing");
+    let subtitle = |device: &str| p.groups.borrow().iter().flat_map(|g| &g.volumes).find(|v| v.volume.device == device).unwrap().row.subtitle().to_string();
+    assert_eq!(subtitle("/dev/sda1"), "FAT · 1.0 GB of 8.6 GB used, 7.5 GB free");
+    w.sys.first("df -B1", Out::ok("Used Avail Mounted on\n8000000000 500000000 /run/media/me/My Stick\n"));
+    (win.panel("disks").refresh)();
+    assert!(subtitle("/dev/sda1").starts_with("Almost full · "));
+    assert!(texts(p.page.upcast_ref()).iter().any(|t| t == "95 %"));
 
     // unmounting; refused
     act("/dev/sda1", "unmount");
@@ -2366,7 +2411,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 32] = [
+        let scenarios: [(&str, Scenario); 33] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -2374,6 +2419,7 @@ fn main() {
             ("devices", devices),
             ("drivers", drivers),
             ("disks", disks),
+            ("sidebar", sidebar),
             ("password", password),
             ("simple view", simple),
             ("appearance", appearance),

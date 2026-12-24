@@ -290,23 +290,18 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
         row.append(&label);
         sidebar.append(&row);
     }
-    // the apps' panels come last, under a heading
-    let is_app: Vec<bool> = panels.iter().map(|p| p.id.starts_with(panels::APP_PREFIX)).collect();
+    // (`before` is the one shown before it: a hidden one never has the heading)
+    let categories: Vec<&str> = panels.iter().map(|p| panels::category(&p.id)).collect();
     sidebar.set_header_func(move |row, before| {
-        let i = row.index() as usize;
-        let first_app = is_app.get(i) == Some(&true) && before.is_none_or(|b| is_app.get(b.index() as usize) != Some(&true));
-        if first_app {
-            let heading = gtk::Label::new(Some("Apps"));
-            heading.set_xalign(0.0);
-            heading.add_css_class("heading");
-            heading.add_css_class("dim-label");
-            heading.set_margin_top(18);
-            heading.set_margin_bottom(6);
-            heading.set_margin_start(12);
-            row.set_header(Some(&heading));
-        } else {
-            row.set_header(None::<&gtk::Widget>);
+        let of = |r: &gtk::ListBoxRow| categories.get(r.index() as usize).copied().unwrap_or("");
+        let name = of(row);
+        if name.is_empty() || before.is_some_and(|b| of(b) == name) {
+            return row.set_header(None::<&gtk::Widget>);
         }
+        let heading = gtk::Label::builder().label(name).xalign(0.0).margin_top(18).margin_bottom(6).margin_start(12).accessible_role(gtk::AccessibleRole::Heading).build();
+        heading.add_css_class("caption-heading");
+        heading.add_css_class("dim-label");
+        row.set_header(Some(&heading));
     });
     let side_view = adw::ToolbarView::new();
     let side_header = adw::HeaderBar::new();
@@ -381,6 +376,16 @@ pub fn build(app: &adw::Application, cfg: Rc<Config>) -> Rc<Window> {
         }
         w.split.set_show_content(true);
         (p.refresh)();
+        // in sight, also when the window has yet to be laid out
+        row.add_tick_callback(|row, _| {
+            if row.height() == 0 {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(v) = row.ancestor(gtk::Viewport::static_type()).and_downcast::<gtk::Viewport>().filter(|_| row.is_selected()) {
+                v.scroll_to(row, None);
+            }
+            glib::ControlFlow::Break
+        });
     });
     let weak = Rc::downgrade(&w);
     w.search.connect_search_changed(move |_| {
