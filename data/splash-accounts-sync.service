@@ -1,0 +1,12 @@
+[Unit]
+Description=Syncs the SplashOS account
+# not for the login screen, and only when somebody is signed in
+ConditionUser=!@system
+ConditionPathExists=%h/.local/share/splashos/accounts/splashos.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/splash-accounts --sync
+Slice=background.slice
+Nice=10
+IOSchedulingClass=idle

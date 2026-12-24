@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod advanced;
+pub mod cloud;
 pub mod appsettings;
 pub mod devices;
 pub mod disks;

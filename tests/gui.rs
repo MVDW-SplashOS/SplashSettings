@@ -1214,6 +1214,79 @@ fn people(app: &adw::Application) {
     win.window.close();
 }
 
+/// The SplashOS account: hidden without a server, and what a sign-in does.
+/// With SPLASH_CLOUD (see tests/cloud.rs) on a real one, else without a connection.
+fn splash_account(app: &adw::Application) {
+    use splash_account::{Me, Session};
+    use splash_settings::cloud::Part;
+    let w = world("no-server");
+    let win = open(app, &w, "accounts");
+    assert!(win.panel("accounts").get::<Accounts>().splash.is_none());
+    win.window.close();
+
+    let w = world("splash-account");
+    let real = std::env::var("SPLASH_CLOUD").ok();
+    w.sys.set_env("SPLASH_ACCOUNT_SERVER", real.as_deref().unwrap_or("http://127.0.0.1:1"));
+    w.slow.on("splash-accounts --sync", Out::ok(""));
+    let win = open(app, &w, "accounts");
+    let a = win.panel("accounts").get::<Accounts>();
+    let s = a.splash.as_ref().expect("there is a server");
+    assert!(s.account.who.is_visible() && !s.manage.is_visible() && a.people.group.is_visible());
+    let shot = |name: &str| {
+        settle();
+        if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+            std::thread::sleep(Duration::from_millis(400));
+            settle();
+            let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join(format!("splash-account-{name}.png"))).status();
+        }
+    };
+    shot("out");
+    // nobody to sync
+    a.sync();
+    assert!(!w.slow.ran("splash-accounts"));
+
+    let session = match &real {
+        Some(server) => glib::MainContext::default().block_on(async {
+            let email = format!("gui-{}@example.org", glib::real_time());
+            let me = |name: &str| Me { name: name.into(), browser: false };
+            let other = Session::create(server, &email, "Ann", "a long password", &me("Desktop")).await.unwrap().0;
+            let id = other.devices().await.unwrap()[0].id;
+            other.put(&splash_account::sync::apps_of(id), 0, Some(&json!([{"id": "org.example.One", "name": "One & Only"}]))).await.unwrap();
+            Session::sign_in(server, &email, "a long password", &me("Laptop")).await.unwrap()
+        }),
+        None => Session::from_text(&json!({"server": "http://127.0.0.1:1", "email": "ann@example.org", "name": "Ann", "token": "t", "key": "00".repeat(32)}).to_string()).unwrap(),
+    };
+    win.window.close();
+    s.cloud.keep(Some(&session)).unwrap();
+    let win = open(app, &w, "accounts");
+    let a = win.panel("accounts").get::<Accounts>();
+    let s = a.splash.as_ref().unwrap();
+    assert!(s.manage.is_visible());
+    shot("in");
+    s.more.emit_by_name::<()>("activated", &[]);
+    spin("the dialog", || s.dialog.is_mapped());
+    assert_eq!(s.now.subtitle().as_deref(), Some("Not yet"));
+    s.sync.emit_clicked();
+    assert!(!s.sync.is_sensitive() && s.now.subtitle().as_deref() == Some("Syncing…"));
+    spin("synced", || s.sync.is_sensitive());
+    assert!(w.slow.ran("splash-accounts --sync"));
+    let row = &s.parts.iter().find(|p| p.0 == Part::Apps).unwrap().1;
+    assert!(row.is_active());
+    row.set_active(false);
+    assert!(!s.cloud.syncs(Part::Apps) && s.cloud.syncs(Part::Linked));
+    spin("synced again", || s.sync.is_sensitive());
+    shot("dialog");
+    s.elsewhere.emit_by_name::<()>("activated", &[]);
+    let end = Instant::now() + Duration::from_millis(if real.is_some() { 1200 } else { 300 });
+    spin("the apps", || Instant::now() > end);
+    shot("elsewhere");
+    s.dialog.force_close();
+
+    // signed out, here or from elsewhere
+    s.cloud.keep(None).unwrap();
+    win.window.close();
+}
+
 /// An app (gdbus) asks the service on a bus of its own.
 fn accounts_service(_: &adw::Application) {
     use splash_settings::accounts::{self, Answer, Store};
@@ -2088,7 +2161,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 29] = [
+        let scenarios: [(&str, Scenario); 30] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -2105,6 +2178,7 @@ fn main() {
             ("updates without curl", updates_no_curl),
             ("privacy", privacy),
             ("accounts", accounts),
+            ("SplashOS account", splash_account),
             ("people", people),
             ("the accounts service", accounts_service),
             ("settings of apps", app_settings),

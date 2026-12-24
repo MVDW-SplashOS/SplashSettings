@@ -104,7 +104,7 @@ impl Store {
 }
 
 /// Cookies of YouTube only, with somebody signed in.
-fn is_session(text: &str) -> bool {
+pub(crate) fn is_session(text: &str) -> bool {
     let mut signed_in = false;
     for line in text.lines() {
         let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);

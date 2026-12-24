@@ -90,6 +90,31 @@ whichever program changed it (`splash-keep-save.path`, and once more when the
 system stops), and puts it back early in the boot (`splash-keep.service`).
 What is the same as the image's is not kept, so a newer image can change it.
 
+## SplashOS account
+
+One account for all devices of somebody, and the website. SplashOS works without
+one. The account, its rows and dialogs, and the rules of syncing are the crate
+`splash-account` of [SplashKit](https://github.com/MVDW-SplashOS/SplashKit); the
+server is [SplashCloud](https://github.com/MVDW-SplashOS/SplashCloud), which
+cannot read what is in an account. `src/cloud.rs` is this computer's side:
+
+- `splash-accounts --sync` runs every quarter of an hour
+  (`splash-accounts-sync.timer`), and when something changes on the page. It
+  makes the linked accounts and the settings in `SETTINGS` the same as in the
+  account, tells the other devices which Flatpaks are here, and installs those
+  that were sent to this computer. Each of the three has a switch.
+- Two devices changed the same thing: the first one to sync wins.
+- `~/.local/share/splashos/accounts/splashos.json` (mode 0600) has the key of the
+  account. Like the Google session it is not encrypted: programs outside a
+  sandbox can read it.
+
+There is no public server yet, so the page does not show the account. To try it
+with your own, write `{"server": "https://…"}` in
+`~/.config/splashos/account.json`, or set `SPLASH_ACCOUNT_SERVER`.
+
+`SPLASH_CLOUD=http://127.0.0.1:8080 cargo test --test cloud` tries syncing on a
+SplashCloud with `SIGN_UP=open`.
+
 ## Online accounts
 
 The Accounts page signs in to Google in a window of Surf

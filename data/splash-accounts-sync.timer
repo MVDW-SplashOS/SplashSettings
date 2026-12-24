@@ -1,0 +1,11 @@
+[Unit]
+Description=Syncs the SplashOS account now and then
+ConditionUser=!@system
+
+[Timer]
+OnStartupSec=30s
+OnCalendar=*:0/15
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target
