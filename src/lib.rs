@@ -11,6 +11,7 @@ pub mod drivers;
 pub mod helper;
 pub mod input;
 pub mod keep;
+pub mod online;
 pub mod osrelease;
 pub mod polkit;
 pub mod registry;

@@ -1153,122 +1153,213 @@ fn privacy(app: &adw::Application) {
 }
 
 fn accounts(app: &adw::Application) {
+    use splash_settings::online::waiting;
     let w = world("accounts");
     let win = open(app, &w, "accounts");
     let a = win.panel("accounts").get::<Accounts>();
     let file = w.tmp.path("home/.local/share/splashos/accounts/google.cookies");
+    let store = splash_settings::accounts::Store(file.parent().unwrap().into());
     assert_eq!(a.session, file);
-    // without the browser
-    assert!(a.sign_in.is_visible() && !a.sign_in.is_sensitive() && !a.sign_out.is_visible());
+    let rows = || a.online.borrow().iter().map(|(_, r)| format!("{}: {}", r.title(), r.subtitle().unwrap_or_default())).collect::<Vec<_>>();
+    let activate = |r: &adw::ActionRow| r.emit_by_name::<()>("activated", &[]);
+    assert!(rows().is_empty());
 
+    // without the browser there is nothing to sign in with
+    let google = || {
+        activate(&a.add);
+        settle();
+        let d = a.adding.borrow().as_ref().unwrap().dialog.clone();
+        activate(&find(d.upcast_ref(), "Google").downcast().unwrap());
+        settle();
+        let n = a.adding.borrow();
+        let n = n.as_ref().unwrap();
+        // files need rclone
+        assert!(n.files.is_empty());
+        (d, n.name.clone().unwrap(), n.youtube.clone().unwrap(), n.go.clone().unwrap())
+    };
+    let (d, _, y, go) = google();
+    assert!(!y.is_sensitive() && !go.is_sensitive());
+    d.force_close();
     w.sys.command("surf-browser");
-    (win.panel("accounts").refresh)();
-    assert_eq!(a.google.subtitle().as_deref(), Some("Not signed in"));
 
     // the window is closed again
-    let run = format!("surf-browser --sign-in={}", file.display());
-    w.slow.once(&run, Out::fail(""));
-    a.sign_in.emit_clicked();
-    assert_eq!(a.google.subtitle().as_deref(), Some("Waiting for the sign-in window"));
-    assert!(!a.sign_in.is_sensitive());
-    spin("closed", || a.sign_in.is_sensitive());
-    assert_eq!(a.google.subtitle().as_deref(), Some("Not signed in"));
+    let first = waiting(&store, "google");
+    w.slow.once(&format!("surf-browser --sign-in={}", first.display()), Out::fail(""));
+    let (_, _, y, go) = google();
+    assert!(y.is_active() && go.is_sensitive());
+    go.emit_clicked();
+    assert!(a.busy.get() && a.adding.borrow().is_none());
+    spin("closed", || !a.busy.get());
+    assert!(rows().is_empty());
+    // signed in (its first place is taken by the one that came to nothing)
+    let second = waiting(&store, "google-2");
+    w.slow.on(&format!("surf-browser --sign-in={}", second.display()), Out::ok(""));
+    let (.., go) = google();
+    go.emit_clicked();
+    std::fs::write(&second, "one").unwrap();
+    spin("signed in", || rows() == ["Google: YouTube"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
 
-    // signed in
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    w.slow.on(&run, Out::ok(""));
-    a.sign_in.emit_clicked();
-    std::fs::write(&file, "session").unwrap();
-    spin("signed in", || a.sign_out.is_visible());
-    assert!(!a.sign_in.is_visible() && a.devices.is_visible());
-    assert_eq!(a.google.subtitle().as_deref(), Some("Signed in to YouTube"));
-    settle();
-    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
-        std::thread::sleep(Duration::from_millis(300));
+    // one more, from work: it needs a name, and Media has one at a time
+    let third = waiting(&store, "google-3");
+    w.slow.on(&format!("surf-browser --sign-in={}", third.display()), Out::ok(""));
+    let (_, name, _, go) = google();
+    assert!(!go.is_sensitive());
+    name.set_text("Work");
+    assert!(go.is_sensitive());
+    go.emit_clicked();
+    std::fs::write(&third, "two").unwrap();
+    spin("both", || rows() == ["Google: Signed in, nothing is switched on", "Google Work: YouTube"]);
+    assert_eq!((std::fs::read_to_string(&file).unwrap(), std::fs::read_to_string(&second).unwrap()), ("two".into(), "one".into()));
+    picture("accounts");
+    let open = |i: usize| {
+        let row = a.online.borrow()[i].1.clone();
+        activate(&row);
         settle();
-        let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join("accounts.png")).status();
-    }
+        a.detail.borrow().clone().unwrap()
+    };
+    let d = open(0);
+    let y = d.youtube.clone().unwrap();
+    assert!(!y.is_active() && y.subtitle().unwrap().contains("Google Work") && !d.apps.is_visible() && d.devices.is_visible());
+    y.set_active(true);
+    spin("the other way around", || rows() == ["Google: YouTube", "Google Work: Signed in, nothing is switched on"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
 
     // who may use it: Media, and an app that was allowed
-    assert!(a.apps.is_visible() && a.grants.borrow().len() == 1);
-    let store = splash_settings::accounts::Store(file.parent().unwrap().into());
+    assert!(d.apps.is_visible() && d.grants.borrow().len() == 1);
     store.set("org.example.App", "An <App>", true).unwrap();
     (win.panel("accounts").refresh)();
-    let row = a.grants.borrow()[0].1.clone();
+    let row = d.grants.borrow()[0].1.clone();
     assert!(row.is_active() && row.title() == "An &lt;App&gt;");
     row.set_active(false);
     assert!(!store.grants()[0].allowed);
+    picture("account-google");
+    y.set_active(false);
+    spin("off", || !file.exists() && rows()[0].ends_with("nothing is switched on"));
+    y.set_active(true);
+    spin("on", || file.exists());
 
-    // out: only after the question
-    a.sign_out.emit_clicked();
-    settle();
-    let d = win.window.visible_dialog().and_downcast::<adw::AlertDialog>().expect("a question");
+    // out: only after the question, and only that one
+    d.sign_out.emit_clicked();
+    spin("a question", || win.window.visible_dialog().and_downcast::<adw::AlertDialog>().is_some());
     assert!(file.exists());
-    d.emit_by_name_with_details::<()>("response", glib::Quark::from_str("out"), &[&"out"]);
-    d.force_close();
-    spin("signed out", || a.sign_in.is_visible());
-    assert!(!file.exists());
+    press(&win.window, "Sign Out");
+    spin("signed out", || rows() == ["Google Work: Signed in, nothing is switched on"]);
+    assert!(!file.exists() && third.exists());
+    spin("its dialog closed", || a.detail.borrow().is_none());
+    spin("nothing is open", || win.window.visible_dialog().is_none());
+    picture("accounts-end");
     win.window.close();
+    spin("the window is gone", || !win.window.is_visible());
 }
 
-/// Google Drive and the like: linked here, shown in Files. The signing in
-/// itself only with rclone, on a server of its own.
+/// Presses a button of the question that is open.
+fn press(window: &adw::ApplicationWindow, label: &str) {
+    fn go(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+        if let Some(b) = w.downcast_ref::<gtk::Button>().filter(|b| b.label().as_deref() == Some(label) && b.is_mapped()) {
+            return Some(b.clone());
+        }
+        std::iter::successors(w.first_child(), |c| c.next_sibling()).find_map(|c| go(&c, label))
+    }
+    let d = window.visible_dialog().expect("a question");
+    spin(label, || go(d.upcast_ref(), label).is_some());
+    go(d.upcast_ref(), label).unwrap().emit_clicked();
+}
+
+/// A row of a dialog.
+fn find(w: &gtk::Widget, title: &str) -> adw::PreferencesRow {
+    fn go(w: &gtk::Widget, title: &str) -> Option<adw::PreferencesRow> {
+        if let Some(r) = w.downcast_ref::<adw::PreferencesRow>().filter(|r| r.title() == title) {
+            return Some(r.clone());
+        }
+        std::iter::successors(w.first_child(), |c| c.next_sibling()).find_map(|c| go(&c, title))
+    }
+    go(w, title).unwrap_or_else(|| panic!("no {title}"))
+}
+
+fn picture(name: &str) {
+    settle();
+    if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+        std::thread::sleep(Duration::from_millis(400));
+        settle();
+        let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join(format!("{name}.png"))).status();
+    }
+}
+
+/// Accounts with files: linked here, shown in Files. The signing in itself
+/// only with rclone, on a server of its own.
 fn linked(app: &adw::Application) {
     use splash_remote as remote;
-    let picture = |name: &str| {
-        settle();
-        if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
-            std::thread::sleep(Duration::from_millis(400));
-            settle();
-            let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join(format!("{name}.png"))).status();
-        }
-    };
-    // without rclone there is nothing of it
-    let w = world("no-rclone");
-    let win = open(app, &w, "accounts");
-    assert!(win.panel("accounts").get::<Accounts>().linked.borrow().is_empty());
-    win.window.close();
-
     let w = world("linked");
-    w.sys.command("rclone");
+    w.sys.command("rclone").command("surf-browser");
     let win = open(app, &w, "accounts");
     let a = win.panel("accounts").get::<Accounts>();
-    let rows = || a.linked.borrow().iter().map(|l| format!("{} {}", l.row.title(), l.files.is_active())).collect::<Vec<_>>();
-    assert_eq!(rows(), ["Google Drive false"]);
-    // on is signing in; given up it is off again
-    let files = a.linked.borrow()[0].files.clone();
-    files.set_active(true);
-    settle();
-    let d = win.window.visible_dialog().expect("a form");
-    assert_eq!(d.title(), "Google Drive");
-    picture("linked-drive");
-    d.force_close();
-    spin("off again", || rows() == ["Google Drive false"]);
+    let rows = || a.online.borrow().iter().map(|(_, r)| format!("{}: {}", r.title(), r.subtitle().unwrap_or_default())).collect::<Vec<_>>();
+    let activate = |r: &adw::ActionRow| r.emit_by_name::<()>("activated", &[]);
+    let open_account = |i: usize| {
+        let row = a.online.borrow()[i].1.clone();
+        activate(&row);
+        settle();
+        a.detail.borrow().clone().unwrap()
+    };
+    let new = |company: &str| {
+        activate(&a.add);
+        settle();
+        let d = a.adding.borrow().as_ref().unwrap().dialog.clone();
+        if company == "Google" {
+            picture("account-add");
+        }
+        activate(&find(d.upcast_ref(), company).downcast().unwrap());
+        settle();
+    };
+    assert!(rows().is_empty());
 
-    // one that is there already, also when it comes while we look
+    // those that are there already, also when they come while we look
     let conf = remote::file();
     std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
-    std::fs::write(&conf, "[me@nas]\ntype = sftp\nhost = nas\n\n[Dropbox]\ntype = dropbox\n\n[Google Drive]\ntype = drive\nsplash_files = false\n").unwrap();
-    spin("the file is followed", || rows() == ["Google Drive false", "Dropbox true"]);
+    std::fs::write(&conf, "[me@nas]\ntype = sftp\nhost = nas\n\n[Dropbox]\ntype = dropbox\n\n[Google Drive]\ntype = drive\nsplash_files = false\n\n[OneDrive]\ntype = onedrive\n\n[iCloud Drive]\ntype = iclouddrive\n\n[Dropbox Work]\ntype = dropbox\nsplash_account = dropbox-2\n").unwrap();
+    spin("the file is followed", || rows() == ["Google: Signed in, nothing is switched on", "Apple: iCloud Drive", "Microsoft: OneDrive", "Dropbox: Dropbox", "Dropbox Work: Dropbox"]);
     picture("linked");
-    let files = a.linked.borrow()[1].files.clone();
-    files.set_active(false);
-    spin("off", || remote::list().iter().map(|r| r.shown).eq([true, false, false]) && a.linked.borrow()[1].row.subtitle().as_deref() == Some("Signed in, not in Files"));
-    let files = a.linked.borrow()[0].files.clone();
-    files.set_active(true);
-    spin("on", || remote::list()[2].shown && rows() == ["Google Drive true", "Dropbox false"]);
+    let d = open_account(0);
+    let drive = d.files[0].1.clone();
+    assert!(!drive.is_active() && !d.youtube.as_ref().unwrap().is_active());
+    drive.set_active(true);
+    spin("on", || remote::list()[2].shown && rows()[0] == "Google: Google Drive");
+    picture("linked-google");
+    d.dialog.force_close();
+    settle();
+    let d = open_account(4);
+    d.files[0].1.set_active(false);
+    spin("off", || remote::list().iter().map(|r| r.shown).eq([true, true, true, true, true, false]));
     // out, after the question
-    let out = a.linked.borrow()[1].sign_out.clone();
-    out.emit_clicked();
-    spin("a question", || win.window.visible_dialog().is_some());
+    d.sign_out.emit_clicked();
+    spin("a question", || win.window.visible_dialog().and_downcast::<adw::AlertDialog>().is_some());
     picture("linked-out");
-    let d = win.window.visible_dialog().and_downcast::<adw::AlertDialog>().unwrap();
-    d.emit_by_name::<()>("response", &[&"out"]);
-    d.force_close();
-    spin("signed out", || rows() == ["Google Drive true"]);
-    assert_eq!(remote::list().iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["me@nas", "Google Drive"]);
+    press(&win.window, "Sign Out");
+    spin("signed out", || rows().len() == 4 && a.detail.borrow().is_none());
+    spin("nothing is open", || win.window.visible_dialog().is_none());
+    assert_eq!(remote::list().iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["me@nas", "Dropbox", "Google Drive", "OneDrive", "iCloud Drive"]);
+
+    // a second one there: a name, and what it is for
+    new("Google");
+    {
+        let n = a.adding.borrow();
+        let n = n.as_ref().unwrap();
+        n.name.as_ref().unwrap().set_text("Work");
+        n.youtube.as_ref().unwrap().set_active(false);
+        picture("account-new");
+    }
+    let go = a.adding.borrow().as_ref().unwrap().go.clone().unwrap();
+    go.emit_clicked();
+    settle();
+    let f = win.window.visible_dialog().expect("a form");
+    assert_eq!(f.title(), "Google Drive");
+    picture("linked-drive");
+    f.force_close();
+    settle();
+    assert_eq!(rows().len(), 4);
     std::fs::remove_file(&conf).unwrap();
-    spin("gone", || rows() == ["Google Drive false"]);
+    spin("gone", || rows().is_empty());
 
     if !remote::is_installed() {
         println!("no rclone: signing in is not tested");
@@ -1278,37 +1369,44 @@ fn linked(app: &adw::Application) {
     std::fs::create_dir_all(far.join("Photos")).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut server = std::process::Command::new("rclone").args(["serve", "webdav", "--config", "/dev/null", "--user", "me", "--pass", "secret", "--baseurl", "/remote.php/dav/files/me", "--addr", &format!("127.0.0.1:{port}")]).arg(&far).stderr(std::process::Stdio::null()).spawn().unwrap();
-    a.add.emit_by_name::<()>("activated", &[]);
-    settle();
-    picture("linked-add");
-    let dialog = win.window.visible_dialog().expect("the accounts");
-    let find = |title: &str| {
-        fn go(w: &gtk::Widget, title: &str) -> Option<adw::PreferencesRow> {
-            if let Some(r) = w.downcast_ref::<adw::PreferencesRow>().filter(|r| r.title() == title) {
-                return Some(r.clone());
-            }
-            std::iter::successors(w.first_child(), |c| c.next_sibling()).find_map(|c| go(&c, title))
+    let fill = || {
+        let d = win.window.visible_dialog().expect("a form");
+        for (f, v) in [("Address", format!("http://127.0.0.1:{port}")), ("User Name", "me".into()), ("Password", "secret".into())] {
+            find(d.upcast_ref(), f).downcast::<adw::EntryRow>().unwrap().set_text(&v);
         }
-        go(dialog.upcast_ref(), title).unwrap_or_else(|| panic!("no {title}"))
+        find(d.upcast_ref(), "Password").downcast::<adw::EntryRow>().unwrap().emit_by_name::<()>("entry-activated", &[]);
     };
-    find("Nextcloud").downcast::<adw::ActionRow>().unwrap().emit_by_name::<()>("activated", &[]);
+    // the first one has no questions
+    new("Nextcloud");
+    fill();
+    spin("linked", || rows() == ["Nextcloud: Nextcloud"]);
+    new("Nextcloud");
+    let (name, go) = { let n = a.adding.borrow(); let n = n.as_ref().unwrap(); (n.name.clone().unwrap(), n.go.clone().unwrap()) };
+    assert!(!go.is_sensitive());
+    name.set_text("School");
+    go.emit_clicked();
     settle();
-    for (f, v) in [("Address", format!("http://127.0.0.1:{port}")), ("User Name", "me".into()), ("Password", "secret".into())] {
-        find(f).downcast::<adw::EntryRow>().unwrap().set_text(&v);
+    fill();
+    spin("both", || rows() == ["Nextcloud: Nextcloud", "Nextcloud School: Nextcloud"]);
+    let all = remote::list();
+    assert_eq!(all.iter().map(|r| (r.name.as_str(), r.account.as_str(), r.shown)).collect::<Vec<_>>(), [("Nextcloud", "nextcloud", true), ("Nextcloud School", "nextcloud-2", true)]);
+    // Files has both open; one that is switched off is closed again
+    for r in &all {
+        let q = r.clone();
+        glib::spawn_future_local(async move { remote::open(&q).await.unwrap() });
     }
-    find("Password").downcast::<adw::EntryRow>().unwrap().emit_by_name::<()>("entry-activated", &[]);
-    spin("linked", || rows() == ["Google Drive false", "Nextcloud true"]);
-    assert!(remote::list()[0].kind.id == "nextcloud" && remote::list()[0].shown);
-    // Files opens it; switched off it is closed again
-    let r = remote::list().remove(0);
-    let q = r.clone();
-    glib::spawn_future_local(async move { remote::open(&q).await.unwrap() });
-    spin("opened", || r.is_mounted());
-    assert!(r.path().join("Photos").is_dir());
-    let files = a.linked.borrow()[1].files.clone();
-    files.set_active(false);
-    spin("closed", || !r.is_mounted());
-    remote::remove(&r).unwrap();
+    spin("opened", || all.iter().all(|r| r.is_mounted()));
+    assert!(all.iter().all(|r| r.path().join("Photos").is_dir()));
+    let d = open_account(1);
+    d.files[0].1.set_active(false);
+    spin("closed", || !all[1].is_mounted());
+    assert!(all[0].is_mounted());
+    d.dialog.force_close();
+    settle();
+    let d = open_account(0);
+    d.files[0].1.set_active(false);
+    spin("closed too", || !all[0].is_mounted());
+    all.iter().for_each(|r| remote::remove(r).unwrap());
     server.kill().unwrap();
     server.wait().unwrap();
     let socket = glib::user_runtime_dir().join("splash-files-rclone/socket");

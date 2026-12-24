@@ -28,7 +28,7 @@ fn keywords(id: &str) -> &'static str {
         "defaults" => "browser web mail music video photos pdf open with files",
         "accessibility" => "a11y large text contrast zoom pointer cursor size scrollbars animations vision",
         "desktop" => "icons trash drives home tiling windows side by side split buttons minimize maximize",
-        "accounts" => "users people password administrator login google youtube online drive dropbox onedrive icloud mega pcloud box nextcloud cloud files sync sudo run0 root polkit",
+        "accounts" => "users people password administrator login google apple microsoft youtube online drive dropbox onedrive icloud mega pcloud box nextcloud cloud files sync sudo run0 root polkit",
         "devices" => "hardware drivers firmware usb webcam camera printer graphics",
         "disks" => "disks drives hard disk ssd partitions volumes format usb stick free space full size eject offload clean up cleanup trash apps",
         "datetime" => "clock 24-hour am pm seconds weekday time zone timezone ntp",

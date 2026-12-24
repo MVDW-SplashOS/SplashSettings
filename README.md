@@ -21,7 +21,7 @@ desktop, so it doesn't use GNOME Settings.
 | Storage | udisks2 over D-Bus, `df` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
-| Accounts | who can log in and automatic login, `splash-users` (below); Google, for YouTube in Media: Surf shows Google's sign-in page; accounts with files, through `rclone` |
+| Accounts | who can log in and automatic login, `splash-users` (below); online accounts, a row for each account at a company: YouTube for Media (Surf shows Google's sign-in page) and files, through `rclone` |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
 | Registry | only with Advanced Settings on: every setting in a tree, through [`registry`](https://github.com/MVDW-SplashOS/registry) |
 | About | `hostnamectl`, `/proc` |
@@ -124,6 +124,14 @@ with your own, write `{"server": "https://…"}` in
 SplashCloud with `SIGN_UP=open`.
 
 ## Online accounts
+
+There is one row for each account at a company (`src/online.rs`): Google, Apple,
+Microsoft, Dropbox and others. Its dialog has a switch for each thing it is used
+for. Somebody can have more than one at the same company, each with a name such
+as Work. The names are in `~/.local/share/splashos/accounts/online.json`; what
+an account has is kept where the apps look for it. Files can show all of them;
+Media uses one YouTube session at a time (`google.cookies`), and those of other
+accounts wait beside it (`youtube-<id>.cookies`).
 
 The Accounts page signs in to Google in a window of Surf
 (`surf-browser --sign-in=FILE`). `splash-accounts` hands the YouTube session

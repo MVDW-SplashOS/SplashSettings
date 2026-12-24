@@ -1,41 +1,57 @@
 //! Accounts: the SplashOS account (src/cloud.rs; its rows are SplashKit's),
-//! the people who can log in (src/panels/users.rs), and signing in to Google, for the YouTube recommendations in Media
-//! Player. Surf (`surf-browser --sign-in=FILE`) shows Google's own page and
-//! leaves the session in FILE; Settings never sees a password. Signing out
-//! deletes the file. Apps get the session from splash-accounts
-//! (src/accounts.rs); the switches here say which.
+//! the people who can log in (src/panels/users.rs), and the online accounts
+//! (src/online.rs): one row for each account at a company, with a dialog that
+//! switches what it is used for.
 //!
-//! Accounts with files (Google Drive, Dropbox…) are linked here too, through
-//! SplashKit's `splash-remote`. Files shows the ones that are switched on.
+//! YouTube, for Media: Surf (`surf-browser --sign-in=FILE`) shows Google's own
+//! page and leaves the session in FILE; Settings never sees a password. Apps
+//! get the session from splash-accounts (src/accounts.rs).
+//! Files: signed in through SplashKit's `splash-remote`. Files shows the ones
+//! that are switched on.
 
 use crate::accounts::{Grant, Store};
 use crate::cloud::{Cloud, Here, Part};
 use crate::gui::{self, Config};
+use crate::online::{self, Account, Company, YouTube, COMPANIES};
 use crate::panels::users::People;
 use adw::prelude::*;
 use gtk::{gio, glib};
-use splash_remote::{self as remote, Remote, KINDS};
+use splash_remote::{self as remote, Remote};
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 const DEVICES: &str = "https://myaccount.google.com/device-activity";
 
-const EXPLAIN: &str = "Sign in to see your YouTube recommendations and subscriptions in Media.";
-const KEPT: &str = "You sign in on Google's own page. Only the YouTube session is kept, in a file that only your \
+const EXPLAIN: &str = "Your accounts at other companies, and what they are used for here.";
+const KEPT: &str = "You sign in on Google's own page. For YouTube only its session is kept, in a file that only your \
 user can read. Your password is not kept, and your mail and other Google data are not used.";
 const SHARED: &str = " With a SplashOS account it is also in there, encrypted, for your other devices.";
-
-const FILES: &str = "Google shows your YouTube recommendations and subscriptions in Media. The files of an \
-account are in Files while its switch is on.";
 const DRIVE: &str = " Google Drive has a sign-in of its own, which gives access to your files there.";
 
-/// An account with files, or Google Drive before it is linked.
-pub struct Linked {
-    pub remote: Option<Remote>,
-    pub row: adw::ActionRow,
-    pub files: gtk::Switch,
+/// What an account is used for.
+pub struct Detail {
+    pub account: RefCell<Account>,
+    pub dialog: adw::Dialog,
+    pub youtube: Option<adw::SwitchRow>,
+    /// by the kinds of splash-remote
+    pub files: Vec<(&'static str, adw::SwitchRow)>,
     pub sign_out: gtk::Button,
+    /// "Where You Are Signed In" and the apps with access, for YouTube
+    pub devices: adw::ActionRow,
+    pub apps: adw::PreferencesGroup,
+    pub grants: RefCell<Vec<(Grant, adw::SwitchRow)>>,
+    /// the switches follow the account, and not the other way around
+    quiet: Cell<bool>,
+}
+
+/// Adding one: the company, and then its name and what for.
+pub struct Adding {
+    pub dialog: adw::Dialog,
+    pub name: Option<adw::EntryRow>,
+    pub youtube: Option<adw::SwitchRow>,
+    pub files: Vec<(&'static str, adw::SwitchRow)>,
+    pub go: Option<gtk::Button>,
 }
 
 /// The SplashOS account. There is none when there is no server for it.
@@ -67,22 +83,19 @@ pub struct Accounts {
     pub page: adw::NavigationPage,
     pub splash: Option<Splash>,
     pub people: Rc<People>,
-    pub google: adw::ActionRow,
-    pub sign_in: gtk::Button,
-    pub sign_out: gtk::Button,
-    pub devices: adw::ActionRow,
+    /// the YouTube session Media uses
     pub session: PathBuf,
     store: Store,
-    pub apps: adw::PreferencesGroup,
-    pub grants: RefCell<Vec<(Grant, adw::SwitchRow)>>,
     /// "Online Accounts"
     group: adw::PreferencesGroup,
-    pub linked: RefCell<Vec<Linked>>,
+    pub online: RefCell<Vec<(Account, adw::ActionRow)>>,
     pub add: adw::ActionRow,
+    pub detail: RefCell<Option<Rc<Detail>>>,
+    pub adding: RefCell<Option<Adding>>,
     /// Files, or this page elsewhere, changes it too
     watch: RefCell<Option<gio::FileMonitor>>,
     /// Google's page is open
-    busy: Cell<bool>,
+    pub busy: Cell<bool>,
     syncing: Cell<bool>,
     /// something changed while it was syncing
     again: Cell<bool>,
@@ -182,55 +195,30 @@ impl Accounts {
         let content = adw::PreferencesPage::new();
         let people = People::new(cfg);
         let group = gui::group("Online Accounts", EXPLAIN);
-        let google = adw::ActionRow::builder().title("Google").build();
-        google.add_prefix(&gtk::Image::from_icon_name("avatar-default-symbolic"));
-        let sign_in = gui::button("Sign In…", "suggested-action");
-        let sign_out = gui::button("Sign Out", "");
-        google.add_suffix(&sign_in);
-        google.add_suffix(&sign_out);
-        group.add(&google);
         // (its place is after the accounts)
-        let add = next("Add an Account…", "Dropbox, OneDrive, iCloud Drive, MEGA, Nextcloud and others");
         let has_files = cfg.sys.which("rclone");
-        if has_files {
-            group.set_description(Some(FILES));
-        }
-        let kept = format!("{KEPT}{}", if has_files { DRIVE } else { "" });
-        let more = gui::group("", &kept);
-        let devices = adw::ActionRow::builder().title("Where You Are Signed In").subtitle("Google's list, where you can also end this session").activatable(true).build();
-        devices.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
-        more.add(&devices);
-        let apps = gui::group("Apps With Access", "Other apps have to ask you first.");
+        let add = next("Add an Account…", if has_files { "Google, Apple, Microsoft, Dropbox, Nextcloud and others" } else { "Google" });
+        group.add(&add);
         let page = gui::page("Accounts", &content, None);
         let store = Cloud::new(&*cfg.sys).store;
-        let a = Rc::new_cyclic(|me| Accounts { splash: Splash::new(cfg, me), cfg: cfg.clone(), me: me.clone(), page, people, google, sign_in, sign_out, devices, session: store.session(), store, apps, group: group.clone(), linked: RefCell::default(), add, watch: RefCell::default(), grants: RefCell::default(), busy: Cell::new(false), syncing: Cell::new(false), again: Cell::new(false) });
+        let a = Rc::new_cyclic(|me| Accounts { splash: Splash::new(cfg, me), cfg: cfg.clone(), me: me.clone(), page, people, session: store.session(), store, group: group.clone(), online: RefCell::default(), add, detail: RefCell::default(), adding: RefCell::default(), watch: RefCell::default(), busy: Cell::new(false), syncing: Cell::new(false), again: Cell::new(false) });
         if let Some(s) = &a.splash {
-            more.set_description(Some(&format!("{KEPT}{SHARED}{}", if has_files { DRIVE } else { "" })));
             content.add(&s.account.who);
             content.add(&s.manage);
             a.connect_splash(s);
         }
-        for g in [&a.people.group, &a.people.login, &group, &a.apps, &more] {
+        for g in [&a.people.group, &a.people.login, &group] {
             content.add(g);
         }
-        let me = a.me.clone();
-        a.sign_in.connect_clicked(move |_| {
-            if let Some(a) = me.upgrade() {
-                a.start();
+        if has_files {
+            if let Err(e) = online::tidy(&a.store, &a.accounts()) {
+                eprintln!("splash-settings: {e}");
             }
-        });
-        let me = a.me.clone();
-        a.sign_out.connect_clicked(move |_| {
-            if let Some(a) = me.upgrade() {
-                a.ask();
-            }
-        });
+        }
         let me = a.me.clone();
         a.add.connect_activated(move |_| {
             if let Some(a) = me.upgrade() {
-                // Google Drive has its row already
-                let kinds = KINDS.iter().filter(|k| k.cloud && k.id != "drive");
-                remote::ui::choose(&a.page, "Add an Account", kinds, false, a.linker());
+                a.choose();
             }
         });
         if has_files {
@@ -238,16 +226,12 @@ impl Accounts {
                 let me = a.me.clone();
                 m.connect_changed(move |_, _, _, _| {
                     if let Some(a) = me.upgrade() {
-                        a.show_linked();
+                        a.show_online();
                     }
                 });
                 a.watch.replace(Some(m));
             }
         }
-        a.devices.connect_activated(|row| {
-            let window = row.root().and_downcast::<gtk::Window>();
-            gtk::UriLauncher::new(DEVICES).launch(window.as_ref(), gtk::gio::Cancellable::NONE, |_| {});
-        });
         a
     }
 
@@ -333,161 +317,175 @@ impl Accounts {
             s.refresh(self.syncing.get());
         }
         self.people.refresh();
-        let signed_in = self.session.is_file();
-        let browser = self.cfg.sys.which("surf-browser");
-        self.google.set_subtitle(match (signed_in, self.busy.get(), browser) {
-            (_, true, _) => "Waiting for the sign-in window",
-            (true, ..) => "Signed in to YouTube",
-            (_, _, false) => "Surf, the browser, is not installed",
-            _ => "Not signed in",
-        });
-        self.sign_in.set_visible(!signed_in);
-        self.sign_in.set_sensitive(browser && !self.busy.get());
-        self.sign_out.set_visible(signed_in);
-        self.devices.set_visible(signed_in);
-        self.apps.set_visible(signed_in);
-        self.show_grants();
-        self.show_linked();
+        self.show_online();
     }
 
-    fn linker(&self) -> remote::ui::Done {
-        let me = self.me.clone();
-        Rc::new(move |r: Remote| {
-            if let Some(a) = me.upgrade() {
-                gui::toast(&a.google, &format!("{} is in Files now", r.name));
-                a.show_linked();
+    fn accounts(&self) -> Vec<Account> {
+        online::accounts(&self.store, if self.cfg.sys.which("rclone") { remote::list() } else { Vec::new() })
+    }
+
+    /// The accounts, the row to add one, and the dialog when it is open.
+    fn show_online(&self) {
+        let now = self.accounts();
+        if !self.online.borrow().iter().map(|(a, _)| a).eq(&now) {
+            for (_, row) in self.online.take() {
+                self.group.remove(&row);
             }
-        })
-    }
-
-    /// Google Drive, the other accounts, and the row to add one.
-    fn show_linked(&self) {
-        if !self.cfg.sys.which("rclone") {
-            return;
-        }
-        let mut now: Vec<Option<Remote>> = remote::list().into_iter().filter(|r| r.kind.cloud).map(Some).collect();
-        now.sort_by_key(|r| r.as_ref().is_some_and(|r| r.kind.id != "drive"));
-        if !now.iter().flatten().any(|r| r.kind.id == "drive") {
-            now.insert(0, None);
-        }
-        if self.linked.borrow().iter().map(|l| &l.remote).eq(&now) {
-            // a switch that was turned on, and nothing came of it
-            self.linked.borrow().iter().for_each(|l| l.files.set_active(l.remote.as_ref().is_some_and(|r| r.shown)));
-            return;
-        }
-        for l in self.linked.take() {
-            self.group.remove(&l.row);
-        }
-        if self.add.parent().is_some() {
             self.group.remove(&self.add);
+            for a in now {
+                let row = next(&a.title(), &a.about());
+                row.set_use_markup(false);
+                row.add_prefix(&logo(a.company()));
+                let (me, id) = (self.me.clone(), a.id.clone());
+                row.connect_activated(move |_| {
+                    if let Some(a) = me.upgrade() {
+                        a.open(&id);
+                    }
+                });
+                self.group.add(&row);
+                self.online.borrow_mut().push((a, row));
+            }
+            self.group.add(&self.add);
         }
-        for r in now {
-            let l = self.linked_row(r);
-            self.group.add(&l.row);
-            self.linked.borrow_mut().push(l);
-        }
-        self.group.add(&self.add);
+        self.show_detail();
     }
 
-    fn linked_row(&self, r: Option<Remote>) -> Linked {
-        let kind = r.as_ref().map_or(remote::kind("drive"), |r| r.kind);
-        let name = r.as_ref().map_or(kind.label, |r| &r.name);
-        let on = r.as_ref().is_some_and(|r| r.shown);
-        let about = match &r {
-            None => "Not signed in. Switch it on to have it in Files",
-            Some(_) if on => "In Files",
-            Some(_) => "Signed in, not in Files",
+    // ---- one account ----
+
+    pub fn open(&self, id: &str) {
+        let Some(account) = self.accounts().into_iter().find(|a| a.id == id) else { return };
+        let c = account.company();
+        let page = adw::PreferencesPage::new();
+        let uses = gui::group("Use This Account For", "");
+        let switch = |title: &str, about: &str| {
+            let row = adw::SwitchRow::builder().title(title).subtitle(about).build();
+            uses.add(&row);
+            row
         };
-        let row = adw::ActionRow::builder().title(name).subtitle(about).use_markup(false).build();
-        row.add_prefix(&gtk::Image::from_icon_name(kind.icon));
-        let sign_out = gui::button("Sign Out", "");
-        sign_out.set_visible(r.is_some());
-        let files = gtk::Switch::builder().active(on).valign(gtk::Align::Center).tooltip_text("Show in Files").build();
-        row.add_suffix(&sign_out);
-        row.add_suffix(&files);
-        row.set_activatable_widget(Some(&files));
-        let (me, was) = (self.me.clone(), r.clone());
-        files.connect_active_notify(move |s| {
-            let Some(a) = me.upgrade() else { return };
-            match &was {
-                None if s.is_active() => {
-                    let d = remote::ui::add(&a.page, kind, Default::default(), a.linker());
-                    let me = a.me.clone();
-                    // given up: the switch goes back
-                    d.connect_closed(move |_| {
-                        if let Some(a) = me.upgrade() {
-                            a.show_linked();
-                        }
-                    });
-                }
-                Some(r) if r.shown != s.is_active() => a.show_in_files(r.clone(), s.is_active()),
-                _ => {}
-            }
+        let youtube = c.youtube.then(|| switch("YouTube", ""));
+        let has_files = self.cfg.sys.which("rclone");
+        let files: Vec<_> = c.files.iter().filter(|_| has_files).map(|k| (*k, switch(remote::kind(k).label, ""))).collect();
+        page.add(&uses);
+
+        let apps = gui::group("Apps With Access to YouTube", "Other apps have to ask you first.");
+        page.add(&apps);
+        let more = gui::group("", "");
+        let devices = adw::ActionRow::builder().title("Where You Are Signed In").subtitle("Google's list, where you can also end this session").activatable(true).build();
+        devices.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
+        devices.connect_activated(|row| {
+            let window = row.root().and_downcast::<gtk::Window>();
+            gtk::UriLauncher::new(DEVICES).launch(window.as_ref(), gio::Cancellable::NONE, |_| {});
         });
-        if let Some(r) = r.clone() {
+        if c.youtube {
+            more.add(&devices);
+            let shared = if self.splash.is_some() { SHARED } else { "" };
+            more.set_description(Some(&format!("{KEPT}{shared}{}", if has_files { DRIVE } else { "" })));
+            page.add(&more);
+        }
+        let out = gui::group("", "");
+        let sign_out = gui::button("Sign Out…", "destructive-action");
+        sign_out.add_css_class("pill");
+        sign_out.set_halign(gtk::Align::Center);
+        out.add(&sign_out);
+        page.add(&out);
+
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&adw::HeaderBar::new());
+        view.set_content(Some(&page));
+        let over = adw::ToastOverlay::new();
+        over.set_child(Some(&view));
+        let dialog = adw::Dialog::builder().title(account.title()).content_width(480).child(&over).build();
+        dialog.set_follows_content_size(false);
+        dialog.set_content_height(if c.youtube { 560 } else { 300 });
+
+        let detail = Rc::new(Detail { account: RefCell::new(account), dialog, youtube, files, sign_out, devices, apps, grants: RefCell::default(), quiet: Cell::new(false) });
+        self.detail.replace(Some(detail.clone()));
+        self.show_detail();
+        if let Some(row) = &detail.youtube {
             let me = self.me.clone();
-            sign_out.connect_clicked(move |_| {
-                if let Some(a) = me.upgrade() {
-                    let r = r.clone();
-                    glib::spawn_future_local(async move { a.unlink(r).await });
+            row.connect_active_notify(move |row| {
+                if let Some((a, d)) = me.upgrade().and_then(|a| Some((a.clone(), a.detail.borrow().clone()?))).filter(|(_, d)| !d.quiet.get()) {
+                    a.set_youtube(&d, row.is_active());
                 }
             });
         }
-        Linked { remote: r, row, files, sign_out }
-    }
-
-    fn show_in_files(&self, r: Remote, on: bool) {
-        if let Err(e) = remote::show(&r, on) {
-            gui::toast(&self.google, &e);
-        }
-        // (not now: the switch is still busy)
-        let me = self.me.clone();
-        glib::spawn_future_local(async move {
-            if !on {
-                match remote::unsent(&r).await {
-                    // in use: it stays until logging out, Files does not show it
-                    0 => drop(remote::close(&r).await),
-                    n => if let Some(a) = me.upgrade() {
-                        gui::toast(&a.google, &format!("{} {n} files to {}", "Still sending", r.name));
-                    }
+        for (k, row) in &detail.files {
+            let (me, k) = (self.me.clone(), remote::kind(k));
+            row.connect_active_notify(move |row| {
+                let Some((a, d)) = me.upgrade().and_then(|a| Some((a.clone(), a.detail.borrow().clone()?))).filter(|(_, d)| !d.quiet.get()) else { return };
+                let account = d.account.borrow().clone();
+                let mine: Vec<Remote> = account.files.iter().filter(|r| r.kind.id == k.id).cloned().collect();
+                if mine.is_empty() {
+                    a.link(k, &account.id, &account.name);
                 }
-            }
-            if let Some(a) = me.upgrade() {
-                a.show_linked();
+                for r in mine {
+                    a.show_in_files(r, row.is_active());
+                }
+            });
+        }
+        let me = self.me.clone();
+        detail.sign_out.connect_clicked(move |_| {
+            if let Some((a, d)) = me.upgrade().and_then(|a| Some((a.clone(), a.detail.borrow().clone()?))) {
+                glib::spawn_future_local(async move { a.sign_out(d).await });
             }
         });
+        let me = self.me.clone();
+        detail.dialog.connect_closed(move |_| if let Some(a) = me.upgrade() {
+            a.detail.take();
+        });
+        detail.dialog.present(Some(&self.page));
     }
 
-    async fn unlink(&self, r: Remote) {
-        let lost = match remote::unsent(&r).await {
-            0 => String::new(),
-            1 => "One file was not sent yet and would be lost.\n\n".into(),
-            n => format!("{n} files were not sent yet and would be lost.\n\n"),
-        };
-        let d = adw::AlertDialog::new(Some(&format!("Sign Out of {}?", r.name)), Some(&format!("{lost}Your files stay in {}, and are no longer in Files. To take away the access as well, use the security settings of the account.", r.kind.label)));
-        d.add_responses(&[("cancel", "Cancel"), ("out", "Sign Out")]);
-        d.set_response_appearance("out", adw::ResponseAppearance::Destructive);
-        d.set_close_response("cancel");
-        if d.choose_future(&self.page).await != "out" {
+    fn show_detail(&self) {
+        let Some(d) = self.detail.borrow().clone() else { return };
+        let id = d.account.borrow().id.clone();
+        let all = self.accounts();
+        let Some(now) = all.iter().find(|a| a.id == id) else {
+            // signed out, perhaps by another device
+            glib::idle_add_local_once(move || d.dialog.force_close());
             return;
-        }
-        let done = match remote::close(&r).await {
-            Ok(()) => remote::remove(&r),
-            e => e,
         };
-        if let Err(e) = done {
-            gui::toast(&self.google, &format!("Signing out did not work: {e}"));
+        d.quiet.set(true);
+        if let Some(row) = &d.youtube {
+            let browser = self.cfg.sys.which("surf-browser");
+            let other = all.iter().find(|a| a.id != id && a.youtube == YouTube::On);
+            row.set_active(now.youtube == YouTube::On);
+            row.set_sensitive(!self.busy.get() && (now.youtube != YouTube::Out || browser));
+            row.set_subtitle(&match now.youtube {
+                _ if self.busy.get() => "Waiting for the sign-in window".to_string(),
+                YouTube::Out if !browser => "Surf, the browser, is not installed".into(),
+                YouTube::On => "Media shows your recommendations and subscriptions".into(),
+                _ => match other {
+                    Some(o) => glib::markup_escape_text(&format!("Media uses {} now, and one account at a time", o.title())).into(),
+                    None => "Your recommendations and subscriptions in Media".into(),
+                },
+            });
         }
-        self.show_linked();
+        for (k, row) in &d.files {
+            let mine: Vec<&Remote> = now.files.iter().filter(|r| r.kind.id == *k).collect();
+            let on = mine.iter().any(|r| r.shown);
+            row.set_active(on);
+            row.set_subtitle(match on {
+                true => "Your files are in Files, under Cloud",
+                false if mine.is_empty() => "Not signed in. Switch it on to have your files in Files",
+                false => "Signed in, not in Files",
+            });
+        }
+        d.quiet.set(false);
+        let uses = now.youtube == YouTube::On;
+        d.apps.set_visible(uses);
+        d.devices.set_visible(now.youtube != YouTube::Out);
+        d.account.replace(now.clone());
+        self.show_grants(&d);
     }
 
-    fn show_grants(&self) {
+    fn show_grants(&self, d: &Detail) {
         let now = self.store.grants();
-        if self.grants.borrow().iter().map(|(g, _)| g).eq(&now) {
+        if d.grants.borrow().iter().map(|(g, _)| g).eq(&now) {
             return;
         }
-        for (_, row) in self.grants.take() {
-            self.apps.remove(&row);
+        for (_, row) in d.grants.take() {
+            d.apps.remove(&row);
         }
         for g in now {
             let row = adw::SwitchRow::builder().title(glib::markup_escape_text(&g.name)).subtitle(glib::markup_escape_text(&g.key)).active(g.allowed).build();
@@ -497,41 +495,149 @@ impl Accounts {
                     gui::toast(row, &e);
                 }
             });
-            self.apps.add(&row);
-            self.grants.borrow_mut().push((g, row));
+            d.apps.add(&row);
+            d.grants.borrow_mut().push((g, row));
         }
     }
 
-    fn start(&self) {
-        self.busy.set(true);
-        self.refresh();
+    /// On the dialog when it is open.
+    fn say(&self, text: &str) {
+        match &*self.detail.borrow() {
+            Some(d) if d.sign_out.is_mapped() => gui::toast(&d.sign_out, text),
+            _ => gui::toast(&self.add, text),
+        }
+    }
+
+    // (not now: the switch is still busy)
+    fn soon(&self) {
         let me = self.me.clone();
-        let file = format!("--sign-in={}", self.session.display());
-        self.cfg.spawn(&["surf-browser", &file], move |out| {
+        glib::idle_add_local_once(move || if let Some(a) = me.upgrade() {
+            a.show_online();
+        });
+    }
+
+    fn set_youtube(&self, d: &Detail, on: bool) {
+        let account = d.account.borrow().clone();
+        if on && account.youtube == YouTube::Out {
+            return self.sign_in(&account.id, |_| {});
+        }
+        if let Err(e) = online::use_youtube(&self.store, &account.id, on) {
+            self.say(&e);
+        }
+        self.soon();
+        self.sync();
+    }
+
+    /// Google's page, in a window of Surf. `done` hears whether it worked.
+    fn sign_in(&self, id: &str, done: impl FnOnce(bool) + 'static) {
+        if self.busy.replace(true) {
+            return done(false);
+        }
+        self.soon();
+        let file = online::waiting(&self.store, id);
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let (me, id) = (self.me.clone(), id.to_string());
+        self.cfg.spawn(&["surf-browser", &format!("--sign-in={}", file.display())], move |out| {
             let Some(a) = me.upgrade() else { return };
             a.busy.set(false);
-            a.refresh();
-            if a.session.is_file() {
-                gui::toast(&a.google, "Signed in");
+            let there = file.is_file();
+            if there {
+                if let Err(e) = online::use_youtube(&a.store, &id, true) {
+                    a.say(&e);
+                }
                 a.sync();
+            }
+            a.refresh();
+            if there {
+                a.say("Signed in to YouTube");
             } else if !out.ok && out.stderr.contains("surf-browser: ") {
-                gui::toast(&a.google, "Signing in did not work");
+                a.say("Signing in did not work");
+            }
+            done(there);
+        });
+    }
+
+    /// Signs in to a service with files.
+    fn link(&self, k: &'static remote::Kind, id: &str, name: &str) {
+        let me = self.me.clone();
+        let done: remote::ui::Done = Rc::new(move |r: Remote| {
+            if let Some(a) = me.upgrade() {
+                a.show_online();
+                a.say(&format!("{} is in Files now", r.name));
+            }
+        });
+        let d = remote::ui::link(&self.page, k, id, name, done);
+        let me = self.me.clone();
+        // given up: the switch goes back
+        d.connect_closed(move |_| if let Some(a) = me.upgrade() {
+            a.soon();
+        });
+    }
+
+    fn show_in_files(&self, r: Remote, on: bool) {
+        if let Err(e) = remote::show(&r, on) {
+            self.say(&e);
+        }
+        let me = self.me.clone();
+        glib::spawn_future_local(async move {
+            if !on {
+                match remote::unsent(&r).await {
+                    // in use: it stays until logging out, Files does not show it
+                    0 => drop(remote::close(&r).await),
+                    n => if let Some(a) = me.upgrade() {
+                        a.say(&format!("Still sending {n} files to {}", r.name));
+                    }
+                }
+            }
+            if let Some(a) = me.upgrade() {
+                a.show_online();
             }
         });
     }
 
-    fn ask(&self) {
-        let d = adw::AlertDialog::new(Some("Sign Out of Google?"), Some(if self.shared() { "Media will no longer show your recommendations and subscriptions, also on your other devices." } else { "Media will no longer show your recommendations and subscriptions." }));
-        d.add_responses(&[("cancel", "Cancel"), ("out", "Sign Out")]);
-        d.set_response_appearance("out", adw::ResponseAppearance::Destructive);
-        d.set_close_response("cancel");
-        let me = self.me.clone();
-        d.connect_response(Some("out"), move |_, _| {
-            if let Some(a) = me.upgrade() {
-                a.forget();
-            }
-        });
-        d.present(Some(&self.page));
+    /// Out of everything of an account, after a question.
+    async fn sign_out(&self, d: Rc<Detail>) {
+        let account = d.account.borrow().clone();
+        let mut lost = 0;
+        for r in &account.files {
+            lost += remote::unsent(r).await;
+        }
+        let mut text = Vec::new();
+        match lost {
+            0 => {}
+            1 => text.push("One file was not sent yet and would be lost.".to_string()),
+            n => text.push(format!("{n} files were not sent yet and would be lost.")),
+        }
+        if account.youtube == YouTube::On {
+            text.push(format!("Media will no longer show your recommendations and subscriptions{}.", if self.shared() { ", also on your other devices" } else { "" }));
+        }
+        if !account.files.is_empty() {
+            text.push(format!("Your files stay at {}, and are no longer in Files. To take away the access as well, use the security settings of the account.", account.company().label));
+        }
+        let q = adw::AlertDialog::new(Some(&format!("Sign Out of {}?", account.title())), Some(&text.join("\n\n")));
+        q.add_responses(&[("cancel", "Cancel"), ("out", "Sign Out")]);
+        q.set_response_appearance("out", adw::ResponseAppearance::Destructive);
+        q.set_close_response("cancel");
+        if q.choose_future(&d.dialog).await != "out" {
+            return;
+        }
+        let mut wrong = online::forget_youtube(&self.store, &account.id).err();
+        for r in &account.files {
+            let done = match remote::close(r).await {
+                Ok(()) => remote::remove(r),
+                e => e,
+            };
+            wrong = done.err().or(wrong);
+        }
+        if let Some(e) = wrong {
+            self.say(&format!("Signing out did not work: {e}"));
+        }
+        self.show_online();
+        if account.youtube == YouTube::On {
+            self.sync();
+        }
     }
 
     /// Is the Google account in the SplashOS account?
@@ -539,13 +645,159 @@ impl Accounts {
         self.splash.as_ref().is_some_and(|s| s.account.session().is_some() && s.cloud.syncs(Part::Linked))
     }
 
-    pub fn forget(&self) {
-        if let Err(e) = remove(&self.session) {
-            gui::toast(&self.google, &format!("Signing out did not work: {e}"));
+    // ---- a new one ----
+
+    fn choose(&self) {
+        let nav = adw::NavigationView::new();
+        let dialog = adw::Dialog::builder().title("Add an Account").content_width(440).content_height(560).child(&nav).build();
+        let group = gui::group("", "");
+        let has_files = self.cfg.sys.which("rclone");
+        for c in COMPANIES.iter().filter(|c| c.youtube || has_files) {
+            let about = match c.id {
+                "google" if has_files => "YouTube and Google Drive",
+                "google" => "YouTube",
+                "apple" => "iCloud Drive",
+                "microsoft" => "OneDrive",
+                "nextcloud" => "Your own or somebody's server",
+                _ => "",
+            };
+            let row = next(c.label, about);
+            row.add_prefix(&logo(c));
+            let (me, n) = (self.me.clone(), nav.downgrade());
+            row.connect_activated(move |_| if let (Some(a), Some(n)) = (me.upgrade(), n.upgrade()) {
+                a.chosen(&n, c);
+            });
+            group.add(&row);
         }
-        self.refresh();
-        self.sync();
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        nav.add(&adw::NavigationPage::builder().title("Add an Account").child(&bars(&page)).build());
+        let me = self.me.clone();
+        dialog.connect_closed(move |_| if let Some(a) = me.upgrade() {
+            a.adding.take();
+        });
+        dialog.present(Some(&self.page));
+        self.adding.replace(Some(Adding { dialog, name: None, youtube: None, files: Vec::new(), go: None }));
     }
+
+    /// The name of the account, when there is one already, and what it is for.
+    fn chosen(&self, nav: &adw::NavigationView, c: &'static Company) {
+        let here: Vec<String> = self.accounts().into_iter().filter(|a| a.company == c.id).map(|a| a.name).collect();
+        let kinds = if self.cfg.sys.which("rclone") { c.files } else { &[] };
+        if here.is_empty() && !c.youtube {
+            return self.start(c, "", false, kinds.to_vec());
+        }
+        let page = adw::PreferencesPage::new();
+        let about = if here.is_empty() { "To tell your accounts apart, like Work or Private. You can leave it empty." } else { "You have an account here already. Give this one a name, like Work or Private." };
+        let who = gui::group("", about);
+        let name = adw::EntryRow::builder().title("Name").build();
+        who.add(&name);
+        page.add(&who);
+        let uses = gui::group("Use This Account For", "");
+        let browser = self.cfg.sys.which("surf-browser");
+        let switch = |title: &str, about: &str, can: bool| {
+            let row = adw::SwitchRow::builder().title(title).subtitle(about).active(can).sensitive(can).build();
+            uses.add(&row);
+            row
+        };
+        let youtube = c.youtube.then(|| switch("YouTube", if browser { "Your recommendations and subscriptions in Media" } else { "Surf, the browser, is not installed" }, browser));
+        let files: Vec<_> = kinds.iter().map(|k| (*k, switch(remote::kind(k).label, "Your files in Files", true))).collect();
+        page.add(&uses);
+        if youtube.is_some() && files.len() == 1 {
+            uses.set_description(Some("You sign in for each of them."));
+        }
+        let go = gui::button("Continue", "suggested-action");
+        go.add_css_class("pill");
+        go.set_halign(gtk::Align::Center);
+        let below = gui::group("", "");
+        below.add(&go);
+        page.add(&below);
+
+        let check = {
+            let (name, go) = (name.downgrade(), go.downgrade());
+            let rows: Vec<_> = youtube.iter().chain(files.iter().map(|f| &f.1)).map(|r| r.downgrade()).collect();
+            move || {
+                let (Some(name), Some(go)) = (name.upgrade(), go.upgrade()) else { return };
+                let text = name.text().trim().to_lowercase();
+                let free = here.iter().all(|n| n.to_lowercase() != text);
+                go.set_sensitive(free && rows.iter().filter_map(|r| r.upgrade()).any(|r| r.is_active()));
+            }
+        };
+        check();
+        let check = Rc::new(check);
+        for r in youtube.iter().chain(files.iter().map(|f| &f.1)) {
+            let check = check.clone();
+            r.connect_active_notify(move |_| check());
+        }
+        name.connect_changed(move |_| check());
+        let b = go.downgrade();
+        name.connect_entry_activated(move |_| if let Some(b) = b.upgrade().filter(|b| b.is_sensitive()) {
+            b.emit_clicked();
+        });
+        let me = self.me.clone();
+        let (n, y, f) = (name.downgrade(), youtube.as_ref().map(|y| y.downgrade()), files.iter().map(|(k, r)| (*k, r.downgrade())).collect::<Vec<_>>());
+        go.connect_clicked(move |_| {
+            let (Some(a), Some(n)) = (me.upgrade(), n.upgrade()) else { return };
+            let on = |r: &glib::WeakRef<adw::SwitchRow>| r.upgrade().is_some_and(|r| r.is_active());
+            a.start(c, &n.text(), y.as_ref().is_some_and(on), f.iter().filter(|(_, r)| on(r)).map(|(k, _)| *k).collect());
+        });
+        nav.push(&adw::NavigationPage::builder().title(c.label).child(&bars(&page)).build());
+        if let Some(a) = &mut *self.adding.borrow_mut() {
+            (a.name, a.youtube, a.files, a.go) = (Some(name), youtube, files, Some(go));
+        }
+    }
+
+    /// Signs in to one service after the other.
+    fn start(&self, c: &'static Company, name: &str, youtube: bool, kinds: Vec<&'static str>) {
+        if let Some(a) = self.adding.take() {
+            a.dialog.force_close();
+        }
+        let name = name.trim().to_string();
+        let id = match online::add(&self.store, &self.accounts(), c, &name) {
+            Ok(id) => id,
+            Err(e) => return self.say(&e),
+        };
+        let (me, of) = (self.me.clone(), id.clone());
+        let files = move |_| {
+            if let (Some(a), Some(k)) = (me.upgrade(), kinds.first()) {
+                a.link(remote::kind(k), &of, &name);
+            }
+        };
+        if youtube {
+            self.say("Sign in to YouTube in the window of Surf");
+            self.sign_in(&id, files);
+        } else {
+            files(true);
+        }
+    }
+}
+
+/// The logo of a company. Apple's is black or white.
+fn logo(c: &Company) -> gtk::Image {
+    let own = |file: &'static [u8]| gio::BytesIcon::new(&glib::Bytes::from_static(file)).upcast::<gio::Icon>();
+    let image = gtk::Image::builder().pixel_size(24).build();
+    match c.id {
+        "google" => image.set_from_gicon(&own(include_bytes!("../../data/logos/google.svg"))),
+        "microsoft" => image.set_from_gicon(&own(include_bytes!("../../data/logos/microsoft.svg"))),
+        "apple" => {
+            let show = move |i: &gtk::Image, dark: bool| i.set_from_gicon(&own(if dark { include_bytes!("../../data/logos/apple-dark.svg") } else { include_bytes!("../../data/logos/apple.svg") }));
+            let style = adw::StyleManager::default();
+            show(&image, style.is_dark());
+            let i = image.downgrade();
+            style.connect_dark_notify(move |s| if let Some(i) = i.upgrade() {
+                show(&i, s.is_dark());
+            });
+        }
+        _ => image.set_from_gicon(&remote::kind(c.id).icon()),
+    }
+    image
+}
+
+fn bars(child: &impl IsA<gtk::Widget>) -> adw::ToolbarView {
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(child));
+    view
 }
 
 /// Asks which of the apps of the account have to come back. `quiet`: nobody
@@ -666,11 +918,4 @@ fn offer(a: Rc<Accounts>, quiet: bool) {
         dialog.present(Some(&a.page));
         s.offer.replace(Some(Offer { dialog, apps, go }));
     });
-}
-
-fn remove(file: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
 }

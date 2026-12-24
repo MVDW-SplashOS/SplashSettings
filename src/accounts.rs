@@ -99,8 +99,20 @@ impl Store {
         if !is_session(cookies) {
             return Err("this is not a signed-in YouTube session".into());
         }
+        // Media uses another account by now, and these are of the one before
+        let old = std::fs::read_to_string(&file).unwrap_or_default();
+        if let (Some(a), Some(b)) = (whose(&old), whose(cookies)) {
+            if a != b {
+                return Err("this session is of another account".into());
+            }
+        }
         glib::file_set_contents_full(&file, cookies.as_bytes(), glib::FileSetContentsFlags::CONSISTENT, 0o600).map_err(|e| e.to_string())
     }
+}
+
+/// The cookie that stays the same for as long as somebody is signed in.
+fn whose(cookies: &str) -> Option<&str> {
+    cookies.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f.len() == 7 && ["SAPISID", "__Secure-3PAPISID"].contains(&f[5])).max_by_key(|f| f[5] == "SAPISID").map(|f| f[6])
 }
 
 /// Cookies of YouTube only, with somebody signed in.
@@ -393,6 +405,11 @@ mod tests {
         assert!(s.renew("nonsense").is_err());
         s.renew(SESSION).unwrap();
         assert_eq!(std::fs::read_to_string(s.session()).unwrap(), SESSION);
+        // nor is it given to an account that took its place
+        let of = |id: &str| format!("{SESSION}.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\t{id}\n");
+        s.renew(&of("a")).unwrap();
+        s.renew(&of("a").replace("LOGIN_INFO\tme", "LOGIN_INFO\tnew")).unwrap();
+        assert!(s.renew(&of("b")).is_err());
         let _ = std::fs::remove_dir_all(s.0);
     }
 
