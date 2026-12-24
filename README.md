@@ -21,7 +21,7 @@ desktop, so it doesn't use GNOME Settings.
 | Disks | udisks2 over D-Bus, `df` (below) |
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
-| Accounts | who can log in and automatic login, `splash-users` (below); Google, for YouTube in Media: Surf shows Google's sign-in page |
+| Accounts | who can log in and automatic login, `splash-users` (below); Google, for YouTube in Media: Surf shows Google's sign-in page; accounts with files, through `rclone` |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
 | Registry | only with Advanced Settings on: every setting in a tree, through [`registry`](https://github.com/MVDW-SplashOS/registry) |
 | About | `hostnamectl`, `/proc` |
@@ -135,6 +135,16 @@ This keeps Flatpaks out. A program outside a sandbox runs as the user and can
 read the session's file (mode 0600, not encrypted) without asking. The
 interface is in the developer manual (`manual` repo,
 `developer-manual/accounts.md`) and in `src/accounts.rs`.
+
+### Accounts with files
+
+Google Drive, Dropbox, OneDrive, iCloud Drive, MEGA, pCloud, Box and Nextcloud
+are linked on the same page, when `rclone` is installed. The switch of an
+account says whether Files shows it; Files follows the file and has no way of
+its own to add one. Switching it off closes it, signing out forgets it. The
+code is `splash-remote` in SplashKit, which Files uses too (servers are added
+there). They are not in the SplashOS account yet: some services give every
+device a key of its own that cannot be copied.
 
 ## Devices
 

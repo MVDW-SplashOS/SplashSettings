@@ -4,13 +4,17 @@
 //! leaves the session in FILE; Settings never sees a password. Signing out
 //! deletes the file. Apps get the session from splash-accounts
 //! (src/accounts.rs); the switches here say which.
+//!
+//! Accounts with files (Google Drive, Dropbox…) are linked here too, through
+//! SplashKit's `splash-remote`. Files shows the ones that are switched on.
 
 use crate::accounts::{Grant, Store};
 use crate::cloud::{Cloud, Here, Part};
 use crate::gui::{self, Config};
 use crate::panels::users::People;
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
+use splash_remote::{self as remote, Remote, KINDS};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -21,6 +25,18 @@ const EXPLAIN: &str = "Sign in to see your YouTube recommendations and subscript
 const KEPT: &str = "You sign in on Google's own page. Only the YouTube session is kept, in a file that only your \
 user can read. Your password is not kept, and your mail and other Google data are not used.";
 const SHARED: &str = " With a SplashOS account it is also in there, encrypted, for your other devices.";
+
+const FILES: &str = "Google shows your YouTube recommendations and subscriptions in Media. The files of an \
+account are in Files while its switch is on.";
+const DRIVE: &str = " Google Drive has a sign-in of its own, which gives access to your files there.";
+
+/// An account with files, or Google Drive before it is linked.
+pub struct Linked {
+    pub remote: Option<Remote>,
+    pub row: adw::ActionRow,
+    pub files: gtk::Switch,
+    pub sign_out: gtk::Button,
+}
 
 /// The SplashOS account. There is none when there is no server for it.
 pub struct Splash {
@@ -59,6 +75,12 @@ pub struct Accounts {
     store: Store,
     pub apps: adw::PreferencesGroup,
     pub grants: RefCell<Vec<(Grant, adw::SwitchRow)>>,
+    /// "Online Accounts"
+    group: adw::PreferencesGroup,
+    pub linked: RefCell<Vec<Linked>>,
+    pub add: adw::ActionRow,
+    /// Files, or this page elsewhere, changes it too
+    watch: RefCell<Option<gio::FileMonitor>>,
     /// Google's page is open
     busy: Cell<bool>,
     syncing: Cell<bool>,
@@ -166,16 +188,23 @@ impl Accounts {
         google.add_suffix(&sign_in);
         google.add_suffix(&sign_out);
         group.add(&google);
-        let more = gui::group("", KEPT);
+        // (its place is after the accounts)
+        let add = next("Add an Account…", "Dropbox, OneDrive, iCloud Drive, MEGA, Nextcloud and others");
+        let has_files = cfg.sys.which("rclone");
+        if has_files {
+            group.set_description(Some(FILES));
+        }
+        let kept = format!("{KEPT}{}", if has_files { DRIVE } else { "" });
+        let more = gui::group("", &kept);
         let devices = adw::ActionRow::builder().title("Where You Are Signed In").subtitle("Google's list, where you can also end this session").activatable(true).build();
         devices.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
         more.add(&devices);
         let apps = gui::group("Apps With Access", "Other apps have to ask you first.");
         let page = gui::page("Accounts", &content, None);
         let store = Cloud::new(&*cfg.sys).store;
-        let a = Rc::new_cyclic(|me| Accounts { splash: Splash::new(cfg, me), cfg: cfg.clone(), me: me.clone(), page, people, google, sign_in, sign_out, devices, session: store.session(), store, apps, grants: RefCell::default(), busy: Cell::new(false), syncing: Cell::new(false), again: Cell::new(false) });
+        let a = Rc::new_cyclic(|me| Accounts { splash: Splash::new(cfg, me), cfg: cfg.clone(), me: me.clone(), page, people, google, sign_in, sign_out, devices, session: store.session(), store, apps, group: group.clone(), linked: RefCell::default(), add, watch: RefCell::default(), grants: RefCell::default(), busy: Cell::new(false), syncing: Cell::new(false), again: Cell::new(false) });
         if let Some(s) = &a.splash {
-            more.set_description(Some(&format!("{KEPT}{SHARED}")));
+            more.set_description(Some(&format!("{KEPT}{SHARED}{}", if has_files { DRIVE } else { "" })));
             content.add(&s.account.who);
             content.add(&s.manage);
             a.connect_splash(s);
@@ -195,6 +224,25 @@ impl Accounts {
                 a.ask();
             }
         });
+        let me = a.me.clone();
+        a.add.connect_activated(move |_| {
+            if let Some(a) = me.upgrade() {
+                // Google Drive has its row already
+                let kinds = KINDS.iter().filter(|k| k.cloud && k.id != "drive");
+                remote::ui::choose(&a.page, "Add an Account", kinds, false, a.linker());
+            }
+        });
+        if has_files {
+            if let Ok(m) = gio::File::for_path(remote::file()).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+                let me = a.me.clone();
+                m.connect_changed(move |_, _, _, _| {
+                    if let Some(a) = me.upgrade() {
+                        a.show_linked();
+                    }
+                });
+                a.watch.replace(Some(m));
+            }
+        }
         a.devices.connect_activated(|row| {
             let window = row.root().and_downcast::<gtk::Window>();
             gtk::UriLauncher::new(DEVICES).launch(window.as_ref(), gtk::gio::Cancellable::NONE, |_| {});
@@ -298,6 +346,138 @@ impl Accounts {
         self.devices.set_visible(signed_in);
         self.apps.set_visible(signed_in);
         self.show_grants();
+        self.show_linked();
+    }
+
+    fn linker(&self) -> remote::ui::Done {
+        let me = self.me.clone();
+        Rc::new(move |r: Remote| {
+            if let Some(a) = me.upgrade() {
+                gui::toast(&a.google, &format!("{} is in Files now", r.name));
+                a.show_linked();
+            }
+        })
+    }
+
+    /// Google Drive, the other accounts, and the row to add one.
+    fn show_linked(&self) {
+        if !self.cfg.sys.which("rclone") {
+            return;
+        }
+        let mut now: Vec<Option<Remote>> = remote::list().into_iter().filter(|r| r.kind.cloud).map(Some).collect();
+        now.sort_by_key(|r| r.as_ref().is_some_and(|r| r.kind.id != "drive"));
+        if !now.iter().flatten().any(|r| r.kind.id == "drive") {
+            now.insert(0, None);
+        }
+        if self.linked.borrow().iter().map(|l| &l.remote).eq(&now) {
+            // a switch that was turned on, and nothing came of it
+            self.linked.borrow().iter().for_each(|l| l.files.set_active(l.remote.as_ref().is_some_and(|r| r.shown)));
+            return;
+        }
+        for l in self.linked.take() {
+            self.group.remove(&l.row);
+        }
+        if self.add.parent().is_some() {
+            self.group.remove(&self.add);
+        }
+        for r in now {
+            let l = self.linked_row(r);
+            self.group.add(&l.row);
+            self.linked.borrow_mut().push(l);
+        }
+        self.group.add(&self.add);
+    }
+
+    fn linked_row(&self, r: Option<Remote>) -> Linked {
+        let kind = r.as_ref().map_or(remote::kind("drive"), |r| r.kind);
+        let name = r.as_ref().map_or(kind.label, |r| &r.name);
+        let on = r.as_ref().is_some_and(|r| r.shown);
+        let about = match &r {
+            None => "Not signed in. Switch it on to have it in Files",
+            Some(_) if on => "In Files",
+            Some(_) => "Signed in, not in Files",
+        };
+        let row = adw::ActionRow::builder().title(name).subtitle(about).use_markup(false).build();
+        row.add_prefix(&gtk::Image::from_icon_name(kind.icon));
+        let sign_out = gui::button("Sign Out", "");
+        sign_out.set_visible(r.is_some());
+        let files = gtk::Switch::builder().active(on).valign(gtk::Align::Center).tooltip_text("Show in Files").build();
+        row.add_suffix(&sign_out);
+        row.add_suffix(&files);
+        row.set_activatable_widget(Some(&files));
+        let (me, was) = (self.me.clone(), r.clone());
+        files.connect_active_notify(move |s| {
+            let Some(a) = me.upgrade() else { return };
+            match &was {
+                None if s.is_active() => {
+                    let d = remote::ui::add(&a.page, kind, Default::default(), a.linker());
+                    let me = a.me.clone();
+                    // given up: the switch goes back
+                    d.connect_closed(move |_| {
+                        if let Some(a) = me.upgrade() {
+                            a.show_linked();
+                        }
+                    });
+                }
+                Some(r) if r.shown != s.is_active() => a.show_in_files(r.clone(), s.is_active()),
+                _ => {}
+            }
+        });
+        if let Some(r) = r.clone() {
+            let me = self.me.clone();
+            sign_out.connect_clicked(move |_| {
+                if let Some(a) = me.upgrade() {
+                    let r = r.clone();
+                    glib::spawn_future_local(async move { a.unlink(r).await });
+                }
+            });
+        }
+        Linked { remote: r, row, files, sign_out }
+    }
+
+    fn show_in_files(&self, r: Remote, on: bool) {
+        if let Err(e) = remote::show(&r, on) {
+            gui::toast(&self.google, &e);
+        }
+        // (not now: the switch is still busy)
+        let me = self.me.clone();
+        glib::spawn_future_local(async move {
+            if !on {
+                match remote::unsent(&r).await {
+                    // in use: it stays until logging out, Files does not show it
+                    0 => drop(remote::close(&r).await),
+                    n => if let Some(a) = me.upgrade() {
+                        gui::toast(&a.google, &format!("{} {n} files to {}", "Still sending", r.name));
+                    }
+                }
+            }
+            if let Some(a) = me.upgrade() {
+                a.show_linked();
+            }
+        });
+    }
+
+    async fn unlink(&self, r: Remote) {
+        let lost = match remote::unsent(&r).await {
+            0 => String::new(),
+            1 => "One file was not sent yet and would be lost.\n\n".into(),
+            n => format!("{n} files were not sent yet and would be lost.\n\n"),
+        };
+        let d = adw::AlertDialog::new(Some(&format!("Sign Out of {}?", r.name)), Some(&format!("{lost}Your files stay in {}, and are no longer in Files. To take away the access as well, use the security settings of the account.", r.kind.label)));
+        d.add_responses(&[("cancel", "Cancel"), ("out", "Sign Out")]);
+        d.set_response_appearance("out", adw::ResponseAppearance::Destructive);
+        d.set_close_response("cancel");
+        if d.choose_future(&self.page).await != "out" {
+            return;
+        }
+        let done = match remote::close(&r).await {
+            Ok(()) => remote::remove(&r),
+            e => e,
+        };
+        if let Err(e) = done {
+            gui::toast(&self.google, &format!("Signing out did not work: {e}"));
+        }
+        self.show_linked();
     }
 
     fn show_grants(&self) {

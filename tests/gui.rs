@@ -1074,6 +1074,111 @@ fn accounts(app: &adw::Application) {
     win.window.close();
 }
 
+/// Google Drive and the like: linked here, shown in Files. The signing in
+/// itself only with rclone, on a server of its own.
+fn linked(app: &adw::Application) {
+    use splash_remote as remote;
+    let picture = |name: &str| {
+        settle();
+        if let Some(dir) = std::env::var_os("SPLASH_SHOTS") {
+            std::thread::sleep(Duration::from_millis(400));
+            settle();
+            let _ = std::process::Command::new("import").args(["-window", "root"]).arg(PathBuf::from(dir).join(format!("{name}.png"))).status();
+        }
+    };
+    // without rclone there is nothing of it
+    let w = world("no-rclone");
+    let win = open(app, &w, "accounts");
+    assert!(win.panel("accounts").get::<Accounts>().linked.borrow().is_empty());
+    win.window.close();
+
+    let w = world("linked");
+    w.sys.command("rclone");
+    let win = open(app, &w, "accounts");
+    let a = win.panel("accounts").get::<Accounts>();
+    let rows = || a.linked.borrow().iter().map(|l| format!("{} {}", l.row.title(), l.files.is_active())).collect::<Vec<_>>();
+    assert_eq!(rows(), ["Google Drive false"]);
+    // on is signing in; given up it is off again
+    let files = a.linked.borrow()[0].files.clone();
+    files.set_active(true);
+    settle();
+    let d = win.window.visible_dialog().expect("a form");
+    assert_eq!(d.title(), "Google Drive");
+    picture("linked-drive");
+    d.force_close();
+    spin("off again", || rows() == ["Google Drive false"]);
+
+    // one that is there already, also when it comes while we look
+    let conf = remote::file();
+    std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+    std::fs::write(&conf, "[me@nas]\ntype = sftp\nhost = nas\n\n[Dropbox]\ntype = dropbox\n\n[Google Drive]\ntype = drive\nsplash_files = false\n").unwrap();
+    spin("the file is followed", || rows() == ["Google Drive false", "Dropbox true"]);
+    picture("linked");
+    let files = a.linked.borrow()[1].files.clone();
+    files.set_active(false);
+    spin("off", || remote::list().iter().map(|r| r.shown).eq([true, false, false]) && a.linked.borrow()[1].row.subtitle().as_deref() == Some("Signed in, not in Files"));
+    let files = a.linked.borrow()[0].files.clone();
+    files.set_active(true);
+    spin("on", || remote::list()[2].shown && rows() == ["Google Drive true", "Dropbox false"]);
+    // out, after the question
+    let out = a.linked.borrow()[1].sign_out.clone();
+    out.emit_clicked();
+    spin("a question", || win.window.visible_dialog().is_some());
+    picture("linked-out");
+    let d = win.window.visible_dialog().and_downcast::<adw::AlertDialog>().unwrap();
+    d.emit_by_name::<()>("response", &[&"out"]);
+    d.force_close();
+    spin("signed out", || rows() == ["Google Drive true"]);
+    assert_eq!(remote::list().iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["me@nas", "Google Drive"]);
+    std::fs::remove_file(&conf).unwrap();
+    spin("gone", || rows() == ["Google Drive false"]);
+
+    if !remote::is_installed() {
+        println!("no rclone: signing in is not tested");
+        return win.window.close();
+    }
+    let far = w.tmp.path("far");
+    std::fs::create_dir_all(far.join("Photos")).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut server = std::process::Command::new("rclone").args(["serve", "webdav", "--config", "/dev/null", "--user", "me", "--pass", "secret", "--baseurl", "/remote.php/dav/files/me", "--addr", &format!("127.0.0.1:{port}")]).arg(&far).stderr(std::process::Stdio::null()).spawn().unwrap();
+    a.add.emit_by_name::<()>("activated", &[]);
+    settle();
+    picture("linked-add");
+    let dialog = win.window.visible_dialog().expect("the accounts");
+    let find = |title: &str| {
+        fn go(w: &gtk::Widget, title: &str) -> Option<adw::PreferencesRow> {
+            if let Some(r) = w.downcast_ref::<adw::PreferencesRow>().filter(|r| r.title() == title) {
+                return Some(r.clone());
+            }
+            std::iter::successors(w.first_child(), |c| c.next_sibling()).find_map(|c| go(&c, title))
+        }
+        go(dialog.upcast_ref(), title).unwrap_or_else(|| panic!("no {title}"))
+    };
+    find("Nextcloud").downcast::<adw::ActionRow>().unwrap().emit_by_name::<()>("activated", &[]);
+    settle();
+    for (f, v) in [("Address", format!("http://127.0.0.1:{port}")), ("User Name", "me".into()), ("Password", "secret".into())] {
+        find(f).downcast::<adw::EntryRow>().unwrap().set_text(&v);
+    }
+    find("Password").downcast::<adw::EntryRow>().unwrap().emit_by_name::<()>("entry-activated", &[]);
+    spin("linked", || rows() == ["Google Drive false", "Nextcloud true"]);
+    assert!(remote::list()[0].kind.id == "nextcloud" && remote::list()[0].shown);
+    // Files opens it; switched off it is closed again
+    let r = remote::list().remove(0);
+    let q = r.clone();
+    glib::spawn_future_local(async move { remote::open(&q).await.unwrap() });
+    spin("opened", || r.is_mounted());
+    assert!(r.path().join("Photos").is_dir());
+    let files = a.linked.borrow()[1].files.clone();
+    files.set_active(false);
+    spin("closed", || !r.is_mounted());
+    remote::remove(&r).unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let socket = glib::user_runtime_dir().join("splash-files-rclone/socket");
+    let _ = std::process::Command::new("pkill").args(["-f", &format!("rcd.*{}", socket.display())]).status();
+    win.window.close();
+}
+
 /// Who can log in: adding, changing and removing, and automatic login.
 fn people(app: &adw::Application) {
     let w = world("people");
@@ -2261,7 +2366,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 31] = [
+        let scenarios: [(&str, Scenario); 32] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -2278,6 +2383,7 @@ fn main() {
             ("updates without curl", updates_no_curl),
             ("privacy", privacy),
             ("accounts", accounts),
+            ("accounts with files", linked),
             ("SplashOS account", splash_account),
             ("new install", new_install),
             ("people", people),
