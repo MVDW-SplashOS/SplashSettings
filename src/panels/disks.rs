@@ -2,8 +2,9 @@
 //! mount, rename, check, format or delete it. udisks does the work; what
 //! SplashOS runs from is locked.
 
-use crate::disks::{self, Disk, Format, Part, Step, Volume};
+use crate::disks::{self, Disk, Format, Part, Role, Step, Volume};
 use crate::gui::{self, Config};
+use crate::panels::storage::Storage;
 use adw::prelude::*;
 use gtk::glib::{self, Variant};
 use std::cell::{Cell, RefCell};
@@ -84,6 +85,8 @@ pub struct Disks {
     /// what is being done
     pub banner: adw::Banner,
     pub groups: RefCell<Vec<DiskGroup>>,
+    /// what can go, and the apps: below the disk they are on
+    pub storage: Rc<Storage>,
     trouble: RefCell<Option<adw::PreferencesGroup>>,
     shown: RefCell<Option<(R<Vec<Disk>>, bool)>>,
     /// the volumes that are open
@@ -125,6 +128,7 @@ impl Disks {
             content,
             banner,
             groups: RefCell::default(),
+            storage: Storage::new(cfg),
             trouble: RefCell::default(),
             shown: RefCell::default(),
             open: Rc::default(),
@@ -133,6 +137,12 @@ impl Disks {
             last_resize: RefCell::default(),
             busy: Cell::new(false),
             stamp: RefCell::default(),
+        });
+        let me = d.me.clone();
+        *d.storage.changed.borrow_mut() = Box::new(move || {
+            if let Some(d) = me.upgrade() {
+                d.disks();
+            }
         });
         let me = d.me.clone();
         cfg.advanced.follow(move |on| {
@@ -154,6 +164,11 @@ impl Disks {
     }
 
     pub fn refresh(&self) {
+        self.disks();
+        self.storage.look();
+    }
+
+    fn disks(&self) {
         if self.busy.get() {
             return;
         }
@@ -169,6 +184,10 @@ impl Disks {
         if let Some(g) = self.trouble.take() {
             self.content.remove(&g);
         }
+        let below = [&self.storage.ideas, &self.storage.apps];
+        for g in below.into_iter().filter(|g| g.parent().is_some()) {
+            self.content.remove(g);
+        }
         let trouble = match &now.0 {
             Err(e) => Some(e.as_str()),
             Ok(all) if all.is_empty() => Some("There are no disks"),
@@ -179,11 +198,21 @@ impl Disks {
             self.content.add(&g);
             self.trouble.replace(Some(g));
         }
+        let home = |d: &Disk| d.volumes().find(|v| v.role == Some(Role::Data) && !v.mounts.is_empty()).cloned();
+        let mut full = None;
         for d in now.0.iter().flatten() {
             let g = self.group(d, advanced);
             self.content.add(&g.group);
             self.groups.borrow_mut().push(g);
+            if let Some(v) = home(d).filter(|_| below[0].parent().is_none()) {
+                full = v.left.filter(|_| v.almost_full());
+                below.into_iter().for_each(|g| self.content.add(g));
+            }
         }
+        for g in below.into_iter().filter(|g| g.parent().is_none()) {
+            self.content.add(g);
+        }
+        self.storage.full(full);
         self.shown.replace(Some(now));
     }
 

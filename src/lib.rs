@@ -15,6 +15,7 @@ pub mod osrelease;
 pub mod polkit;
 pub mod registry;
 pub mod search;
+pub mod storage;
 pub mod sys;
 pub mod units;
 pub mod update;

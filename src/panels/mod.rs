@@ -22,6 +22,7 @@ pub mod power;
 pub mod privacy;
 pub mod registry;
 pub mod sound;
+pub mod storage;
 pub mod updates;
 
 use crate::gui::Config;

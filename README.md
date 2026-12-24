@@ -186,7 +186,12 @@ The Storage page (`src/disks.rs`, `disks` for `splash-settings`) shows every
 disk with its volumes: the total size, what is used and free, and per volume a
 bar with how full it is, as `df` counts it (what the file system keeps for
 itself is not free). Of volumes that are not mounted, and of the system's own
-(it is below an overlay), that is unknown and grey. The page also mounts,
+(it is below an overlay), that is unknown and grey. Below the disk with the files and
+apps is what can go (`src/storage.rs`): leftovers of apps, the trash and, when
+that disk is almost full, the largest apps to offload; then what every app
+takes. The Store does that work: `splash-store --storage`, `--offload`,
+`--restore` and `--clean`; with a Store that has no `--storage` it is not shown.
+The page also mounts,
 renames, checks, formats, deletes and creates them, erases whole disks and
 ejects them. udisks2 does the work, so there is no root helper: a USB stick
 needs no password, a disk in the computer does. Only the file systems whose

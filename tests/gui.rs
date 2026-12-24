@@ -692,6 +692,98 @@ fn drivers(app: &adw::Application) {
     win.window.close();
 }
 
+fn storage(app: &adw::Application) {
+    use disk_fixture::{computer, CMDLINE};
+    use splash_settings::panels::disks::Disks;
+    let w = world("storage");
+    let df = |left: u64| {
+        w.sys.first("df -B1", Out::ok(&format!("Used Avail Mounted on\n100000000000 {left}000000 /var\n")));
+    };
+    w.sys.on("busctl --json=short call org.freedesktop.UDisks2", Out::ok(&computer().json())).file("/proc/cmdline", CMDLINE);
+    df(400_000);
+    let store = |here: &[(&str, u64)], away: &[(&str, u64)], unused: u64| {
+        let all = |l: &[(&str, u64)]| l.iter().map(|(n, mb)| json!({"id": format!("test.{n}"), "name": n, "icon": null, "size": mb * 1_000_000, "data": 2_000_000, "offload": *n != "Tool"})).collect::<Vec<_>>();
+        w.slow.first("splash-store --storage", Out::ok(&json!({"apps": all(here), "offloaded": all(away), "unused": {"count": 1, "size": unused * 1_000_000}}).to_string()));
+    };
+    let mut here = vec![("Game <3>", 3000), ("Tool", 2000), ("Draw", 400), ("Film", 300), ("Mail", 200), ("Notes", 100), ("Maps", 90)];
+    store(&here, &[], 700);
+    w.slow.on("du -s -B1", Out::ok("80000000\t/x\n"));
+    let win = open(app, &w, "disks");
+    let s = win.panel("disks").get::<Disks>().storage.clone();
+    let ideas = || s.idea_rows.borrow().iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+    let apps = || s.app_rows.borrow().iter().map(|r| (r.0.clone(), r.2.as_ref().and_then(|b| b.label()).unwrap_or_default().to_string())).collect::<Vec<_>>();
+    // (not in one go: pressing one makes new rows)
+    let press = |id: &str| {
+        let b = s.app_rows.borrow().iter().find(|r| r.0 == id).unwrap().2.clone().unwrap();
+        b.emit_clicked();
+    };
+
+    // there is room: only what nobody misses
+    spin("the store", || s.apps.is_visible());
+    assert_eq!(ideas(), ["*unused", "*trash"]);
+    assert_eq!(s.ideas.description().unwrap_or_default(), "");
+    assert_eq!(apps().len(), 5);
+    assert_eq!(apps()[..2], [("test.Game <3>".to_string(), "Offload".to_string()), ("test.Tool".into(), "".into())], "a tool cannot come back");
+    assert_eq!(s.more.title(), "Show All 7 Apps");
+    s.more.emit_by_name::<()>("activated", &[]);
+    assert_eq!(apps().len(), 7);
+    assert!(!w.slow.ran("splash-store --offload") && !w.slow.ran("splash-store --clean") && !w.slow.ran("gio"), "showing changes nothing");
+
+    // almost full: the largest apps too
+    df(2_000);
+    (win.panel("disks").refresh)();
+    spin("it is almost full", || s.ideas.description().is_some_and(|d| d.contains("2.0 GB is left")));
+    assert_eq!(ideas(), ["test.Game <3>", "*unused", "test.Draw", "test.Film", "*trash"]);
+
+    // the Store that is open does it later
+    let first = s.idea_rows.borrow()[0].2.clone();
+    first.emit_clicked();
+    spin("offloading", || w.slow.ran("splash-store --offload test.Game <3>"));
+    assert!(!s.idea_rows.borrow()[0].2.is_sensitive(), "not twice");
+    let game = here.remove(0);
+    store(&here, &[game], 700);
+    df(5_000);
+    spin("offloaded", || !ideas().contains(&"test.Game <3>".into()) && apps().last().unwrap().1 == "Download");
+    spin("the disk too", || s.ideas.description().is_some_and(|d| d.contains("5.0 GB is left")));
+    assert!(s.app_rows.borrow().last().unwrap().1.subtitle().unwrap().contains("Offloaded, 3.0 GB saved"));
+    press("test.Game <3>");
+    spin("restoring", || w.slow.ran("splash-store --restore test.Game <3>"));
+    here.insert(0, game);
+    store(&here, &[], 700);
+    spin("back", || apps()[0] == ("test.Game <3>".to_string(), "Offload".to_string()));
+
+    // the Store cannot: it can be tried again
+    w.slow.once("splash-store --offload", Out::fail("no"));
+    press("test.Draw");
+    assert!(!s.app_rows.borrow().iter().find(|r| r.0 == "test.Draw").unwrap().2.as_ref().unwrap().is_sensitive());
+    spin("not offloaded", || s.app_rows.borrow().iter().find(|r| r.0 == "test.Draw").unwrap().2.as_ref().unwrap().is_sensitive());
+
+    // leftovers; the trash only after a question
+    let button = |key: &str| s.idea_rows.borrow().iter().find(|r| r.0 == key).unwrap().2.clone();
+    store(&here, &[], 0);
+    button("*unused").emit_clicked();
+    spin("cleaned", || w.slow.ran("splash-store --clean") && !ideas().contains(&"*unused".into()));
+    for (r, ran) in [("cancel", false), ("ok", true)] {
+        button("*trash").emit_clicked();
+        let q = s.question.borrow().clone().unwrap();
+        spin("asked", || q.is_mapped());
+        settle();
+        w.slow.first("du -s -B1", Out::ok(if ran { "4096\t/x\n" } else { "80000000\t/x\n" }));
+        q.emit_by_name_with_details::<()>("response", glib::Quark::from_str(r), &[&r]);
+        q.force_close();
+        settle();
+        spin("the answer", || ideas().contains(&"*trash".into()) != ran);
+        assert_eq!(w.slow.ran("gio trash --empty"), ran);
+    }
+
+    // a Store that cannot tell
+    w.slow.first("splash-store --storage", Out::fail("Unknown option --storage"));
+    (win.panel("disks").refresh)();
+    spin("nothing to show", || !s.apps.is_visible() && !s.ideas.is_visible());
+    win.window.close();
+    settle();
+}
+
 /// What the labels below `w` say, from the top.
 fn texts(w: &gtk::Widget) -> Vec<String> {
     let mut all: Vec<String> = w.downcast_ref::<gtk::Label>().map(|l| l.text().to_string()).into_iter().collect();
@@ -2411,7 +2503,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 33] = [
+        let scenarios: [(&str, Scenario); 34] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -2419,6 +2511,7 @@ fn main() {
             ("devices", devices),
             ("drivers", drivers),
             ("disks", disks),
+            ("storage", storage),
             ("sidebar", sidebar),
             ("password", password),
             ("simple view", simple),
