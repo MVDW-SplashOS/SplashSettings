@@ -8,11 +8,14 @@
 //! get the session from splash-accounts (src/accounts.rs).
 //! Files: signed in through SplashKit's `splash-remote`. Files shows the ones
 //! that are switched on.
+//! Calendars: src/panels/calendars.rs. Calendar shows the ones that are
+//! switched on.
 
 use crate::accounts::{Grant, Store};
 use crate::cloud::{Cloud, Here, Part};
 use crate::gui::{self, Config};
-use crate::online::{self, Account, Company, YouTube, COMPANIES};
+use crate::online::{self, Account, Calendars, Company, YouTube, COMPANIES};
+use crate::panels::calendars;
 use crate::panels::users::People;
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -21,6 +24,8 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
+/// The app that syncs calendars.
+const CALENDAR: &str = "splash-calendar";
 const DEVICES: &str = "https://myaccount.google.com/device-activity";
 
 const EXPLAIN: &str = "Your accounts at other companies, and what they are used for here.";
@@ -36,6 +41,11 @@ pub struct Detail {
     pub youtube: Option<adw::SwitchRow>,
     /// by the kinds of splash-remote
     pub files: Vec<(&'static str, adw::SwitchRow)>,
+    pub calendar: Option<adw::SwitchRow>,
+    /// more about the calendars: the ones that are linked by an address, and
+    /// what is wrong
+    pub links: adw::PreferencesGroup,
+    linked: RefCell<(Vec<splash_dav::Link>, bool, Vec<adw::ActionRow>)>,
     pub sign_out: gtk::Button,
     /// "Where You Are Signed In" and the apps with access, for YouTube
     pub devices: adw::ActionRow,
@@ -51,6 +61,7 @@ pub struct Adding {
     pub name: Option<adw::EntryRow>,
     pub youtube: Option<adw::SwitchRow>,
     pub files: Vec<(&'static str, adw::SwitchRow)>,
+    pub calendar: Option<adw::SwitchRow>,
     pub go: Option<gtk::Button>,
 }
 
@@ -93,7 +104,7 @@ pub struct Accounts {
     pub detail: RefCell<Option<Rc<Detail>>>,
     pub adding: RefCell<Option<Adding>>,
     /// Files, or this page elsewhere, changes it too
-    watch: RefCell<Option<gio::FileMonitor>>,
+    watch: RefCell<Vec<gio::FileMonitor>>,
     /// Google's page is open
     pub busy: Cell<bool>,
     syncing: Cell<bool>,
@@ -105,6 +116,16 @@ fn next(title: &str, about: &str) -> adw::ActionRow {
     let row = adw::ActionRow::builder().title(title).subtitle(about).activatable(true).build();
     row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
     row
+}
+
+fn ago(t: i64) -> String {
+    match (glib::real_time() / 1_000_000 - t).max(0) / 60 {
+        0..=1 => "Just now".into(),
+        m @ 2..=59 => format!("{m} minutes ago"),
+        60..=119 => "An hour ago".into(),
+        m @ 120..=2879 => format!("{} hours ago", m / 60),
+        m => format!("{} days ago", m / 1440),
+    }
 }
 
 impl Splash {
@@ -176,13 +197,7 @@ impl Splash {
         self.now.set_subtitle(&match self.cloud.last() {
             _ if busy => "Syncing…".into(),
             None => "Not yet".to_string(),
-            Some(t) => match (glib::real_time() / 1_000_000 - t).max(0) / 60 {
-                0..=1 => "Just now".into(),
-                m @ 2..=59 => format!("{m} minutes ago"),
-                60..=119 => "An hour ago".into(),
-                m @ 120..=2879 => format!("{} hours ago", m / 60),
-                m => format!("{} days ago", m / 1440),
-            },
+            Some(t) => ago(t),
         });
         for (p, row) in &self.parts {
             row.set_active(self.cloud.syncs(*p));
@@ -197,7 +212,8 @@ impl Accounts {
         let group = gui::group("Online Accounts", EXPLAIN);
         // (its place is after the accounts)
         let has_files = cfg.sys.which("rclone");
-        let add = next("Add an Account…", if has_files { "Google, Apple, Microsoft, Dropbox, Nextcloud and others" } else { "Google" });
+        let has_calendar = cfg.sys.which(CALENDAR);
+        let add = next("Add an Account…", if has_files { "Google, Apple, Microsoft, Dropbox, Nextcloud and others" } else if has_calendar { "Google, Apple, Microsoft and Nextcloud" } else { "Google" });
         group.add(&add);
         let page = gui::page("Accounts", &content, None);
         let store = Cloud::new(&*cfg.sys).store;
@@ -210,7 +226,7 @@ impl Accounts {
         for g in [&a.people.group, &a.people.login, &group] {
             content.add(g);
         }
-        if has_files {
+        if has_files || has_calendar {
             if let Err(e) = online::tidy(&a.store, &a.accounts()) {
                 eprintln!("splash-settings: {e}");
             }
@@ -221,15 +237,15 @@ impl Accounts {
                 a.choose();
             }
         });
-        if has_files {
-            if let Ok(m) = gio::File::for_path(remote::file()).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+        for f in [has_files.then(remote::file), has_calendar.then(splash_dav::file), has_calendar.then(splash_dav::went_file)].into_iter().flatten() {
+            if let Ok(m) = gio::File::for_path(f).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
                 let me = a.me.clone();
                 m.connect_changed(move |_, _, _, _| {
                     if let Some(a) = me.upgrade() {
                         a.show_online();
                     }
                 });
-                a.watch.replace(Some(m));
+                a.watch.borrow_mut().push(m);
             }
         }
         a
@@ -321,7 +337,7 @@ impl Accounts {
     }
 
     fn accounts(&self) -> Vec<Account> {
-        online::accounts(&self.store, if self.cfg.sys.which("rclone") { remote::list() } else { Vec::new() })
+        online::accounts(&self.store, if self.cfg.sys.which("rclone") { remote::list() } else { Vec::new() }, if self.cfg.sys.which(CALENDAR) { splash_dav::accounts().unwrap_or_default() } else { Vec::new() })
     }
 
     /// The accounts, the row to add one, and the dialog when it is open.
@@ -364,8 +380,11 @@ impl Accounts {
         };
         let youtube = c.youtube.then(|| switch("YouTube", ""));
         let has_files = self.cfg.sys.which("rclone");
-        let files: Vec<_> = c.files.iter().filter(|_| has_files).map(|k| (*k, switch(remote::kind(k).label, ""))).collect();
+        let files: Vec<_> = c.files.iter().filter(|_| has_files).map(|k| (*k, switch(online::files_label(k), ""))).collect();
+        let calendar = c.calendar.filter(|_| self.cfg.sys.which(CALENDAR)).map(|_| switch("Calendar", ""));
         page.add(&uses);
+        let links = gui::group("", "");
+        page.add(&links);
 
         let apps = gui::group("Apps With Access to YouTube", "Other apps have to ask you first.");
         page.add(&apps);
@@ -396,9 +415,9 @@ impl Accounts {
         over.set_child(Some(&view));
         let dialog = adw::Dialog::builder().title(account.title()).content_width(480).child(&over).build();
         dialog.set_follows_content_size(false);
-        dialog.set_content_height(if c.youtube { 560 } else { 300 });
+        dialog.set_content_height(if c.youtube { 560 } else if calendar.is_some() { 380 } else { 300 });
 
-        let detail = Rc::new(Detail { account: RefCell::new(account), dialog, youtube, files, sign_out, devices, apps, grants: RefCell::default(), quiet: Cell::new(false) });
+        let detail = Rc::new(Detail { account: RefCell::new(account), dialog, youtube, files, calendar, links, linked: RefCell::default(), sign_out, devices, apps, grants: RefCell::default(), quiet: Cell::new(false) });
         self.detail.replace(Some(detail.clone()));
         self.show_detail();
         if let Some(row) = &detail.youtube {
@@ -416,10 +435,26 @@ impl Accounts {
                 let account = d.account.borrow().clone();
                 let mine: Vec<Remote> = account.files.iter().filter(|r| r.kind.id == k.id).cloned().collect();
                 if mine.is_empty() {
-                    a.link(k, &account.id, &account.name);
+                    a.link(k, &account.id, &account.name, |_| {});
                 }
                 for r in mine {
                     a.show_in_files(r, row.is_active());
+                }
+            });
+        }
+        if let Some(row) = &detail.calendar {
+            let me = self.me.clone();
+            row.connect_active_notify(move |row| {
+                let Some((a, d)) = me.upgrade().and_then(|a| Some((a.clone(), a.detail.borrow().clone()?))).filter(|(_, d)| !d.quiet.get()) else { return };
+                let account = d.account.borrow().clone();
+                match account.calendar.clone() {
+                    Some(c) => {
+                        if let Err(e) = splash_dav::put(splash_dav::Account { on: row.is_active(), ..c }) {
+                            a.say(&e.to_string());
+                        }
+                        a.soon();
+                    }
+                    None => a.link_calendar(account),
                 }
             });
         }
@@ -471,12 +506,70 @@ impl Accounts {
                 false => "Signed in, not in Files",
             });
         }
+        if let Some(row) = &d.calendar {
+            let c = now.calendar.as_ref();
+            let links = now.company().calendar == Some(Calendars::Links);
+            let went = c.filter(|c| c.on).and_then(|c| splash_dav::went().remove(&c.id));
+            row.set_active(c.is_some_and(|c| c.on));
+            row.set_subtitle(&match (c, &went) {
+                (None, _) if links => "Not linked. Switch it on to see your calendar in Calendar".to_string(),
+                (None, _) => "Not signed in. Switch it on to have your calendars in Calendar".into(),
+                (Some(c), _) if !c.on => "Signed in, not in Calendar".into(),
+                (_, None) => "In Calendar. Your events are on their way".into(),
+                (_, Some(w)) if !w.error.is_empty() => glib::markup_escape_text(&format!("{}{}", w.error, if w.when > 0 { format!(". Last synced: {}", ago(w.when).to_lowercase()) } else { String::new() })).into(),
+                (_, Some(w)) => format!("In Calendar{}. Last synced: {}", if links { ", only to look at" } else { "" }, ago(w.when).to_lowercase()),
+            });
+            self.show_links(&d, now, went.is_some_and(|w| w.error == splash_dav::DENIED));
+        }
         d.quiet.set(false);
         let uses = now.youtube == YouTube::On;
         d.apps.set_visible(uses);
         d.devices.set_visible(now.youtube != YouTube::Out);
         d.account.replace(now.clone());
         self.show_grants(&d);
+    }
+
+    /// The calendars that are linked by an address; or signing in again.
+    fn show_links(&self, d: &Rc<Detail>, now: &Account, denied: bool) {
+        let links = match now.calendar.as_ref().map(|c| &c.how) {
+            Some(splash_dav::How::Links(l)) => l.clone(),
+            _ => Vec::new(),
+        };
+        d.links.set_visible(denied || !links.is_empty());
+        if (&d.linked.borrow().0, d.linked.borrow().1) == (&links, denied) {
+            return;
+        }
+        for r in d.linked.take().2 {
+            d.links.remove(&r);
+        }
+        d.links.set_title(if links.is_empty() { "" } else { "Calendars" });
+        let mut rows = Vec::new();
+        for l in &links {
+            let row = adw::ActionRow::builder().title(glib::markup_escape_text(&l.name)).build();
+            let b = gtk::Button::builder().icon_name("user-trash-symbolic").tooltip_text("Remove").valign(gtk::Align::Center).css_classes(["flat"]).build();
+            let (me, l) = (self.me.clone(), l.clone());
+            b.connect_clicked(move |_| {
+                let Some((a, d)) = me.upgrade().and_then(|a| Some((a.clone(), a.detail.borrow().clone()?))) else { return };
+                let Some(mut c) = d.account.borrow().calendar.clone() else { return };
+                let splash_dav::How::Links(all) = &mut c.how else { return };
+                all.retain(|o| *o != l);
+                let r = if all.is_empty() { splash_dav::remove(&c.id) } else { splash_dav::put(c) };
+                if let Err(e) = r {
+                    a.say(&e.to_string());
+                }
+                a.soon();
+            });
+            row.add_suffix(&b);
+            rows.push(row);
+        }
+        let more = next(if denied { "Sign In Again…" } else { "Add Another Calendar…" }, "");
+        let me = self.me.clone();
+        more.connect_activated(move |_| if let Some((a, d)) = me.upgrade().and_then(|a| Some((a.clone(), a.detail.borrow().clone()?))) {
+            a.link_calendar(d.account.borrow().clone());
+        });
+        rows.push(more);
+        rows.iter().for_each(|r| d.links.add(r));
+        d.linked.replace((links, denied, rows));
     }
 
     fn show_grants(&self, d: &Detail) {
@@ -559,8 +652,43 @@ impl Accounts {
         });
     }
 
-    /// Signs in to a service with files.
-    fn link(&self, k: &'static remote::Kind, id: &str, name: &str) {
+    /// Signs in to the calendars. A Nextcloud we are signed in to for its
+    /// files has no questions.
+    fn link_calendar(&self, account: Account) {
+        let me = self.me.clone();
+        glib::spawn_future_local(async move {
+            let done = {
+                let me = me.clone();
+                Rc::new(move || if let Some(a) = me.upgrade() {
+                    a.show_online();
+                    a.say("Your calendars are in Calendar now");
+                })
+            };
+            let mut known = Default::default();
+            // (after "denied" that password is no use)
+            if let Some(r) = account.files.iter().find(|r| r.kind.id == "nextcloud") {
+                if let Some((host, user, pass)) = remote::login(r).await {
+                    if let Some(url) = calendars::server(&host).filter(|_| account.calendar.is_none()) {
+                        let how = splash_dav::How::CalDav(splash_dav::Login { url, user: user.clone(), pass });
+                        if calendars::keep(&account, how).await.is_ok() {
+                            return done();
+                        }
+                    }
+                    known = (host, user);
+                }
+            }
+            let Some(a) = me.upgrade() else { return };
+            let d = calendars::link(&a.page, &account, known, done);
+            let me = a.me.clone();
+            // given up: the switch goes back
+            d.connect_closed(move |_| if let Some(a) = me.upgrade() {
+                a.soon();
+            });
+        });
+    }
+
+    /// Signs in to a service with files. `closed`: done, or given up.
+    fn link(&self, k: &'static remote::Kind, id: &str, name: &str, closed: impl Fn(&Accounts) + 'static) {
         let me = self.me.clone();
         let done: remote::ui::Done = Rc::new(move |r: Remote| {
             if let Some(a) = me.upgrade() {
@@ -573,6 +701,7 @@ impl Accounts {
         // given up: the switch goes back
         d.connect_closed(move |_| if let Some(a) = me.upgrade() {
             a.soon();
+            closed(&a);
         });
     }
 
@@ -616,6 +745,9 @@ impl Accounts {
         if !account.files.is_empty() {
             text.push(format!("Your files stay at {}, and are no longer in Files. To take away the access as well, use the security settings of the account.", account.company().label));
         }
+        if account.calendar.is_some() {
+            text.push(format!("Your calendars stay at {}, and are no longer in Calendar.", account.company().label));
+        }
         let q = adw::AlertDialog::new(Some(&format!("Sign Out of {}?", account.title())), Some(&text.join("\n\n")));
         q.add_responses(&[("cancel", "Cancel"), ("out", "Sign Out")]);
         q.set_response_appearance("out", adw::ResponseAppearance::Destructive);
@@ -624,6 +756,9 @@ impl Accounts {
             return;
         }
         let mut wrong = online::forget_youtube(&self.store, &account.id).err();
+        if account.calendar.is_some() {
+            wrong = splash_dav::remove(&account.id).err().map(|e| e.to_string()).or(wrong);
+        }
         for r in &account.files {
             let done = match remote::close(r).await {
                 Ok(()) => remote::remove(r),
@@ -652,16 +787,20 @@ impl Accounts {
         let dialog = adw::Dialog::builder().title("Add an Account").content_width(440).content_height(560).child(&nav).build();
         let group = gui::group("", "");
         let has_files = self.cfg.sys.which("rclone");
-        for c in COMPANIES.iter().filter(|c| c.youtube || has_files) {
-            let about = match c.id {
-                "google" if has_files => "YouTube and Google Drive",
-                "google" => "YouTube",
-                "apple" => "iCloud Drive",
-                "microsoft" => "OneDrive",
-                "nextcloud" => "Your own or somebody's server",
-                _ => "",
+        let has_calendar = self.cfg.sys.which(CALENDAR);
+        for c in COMPANIES.iter().filter(|c| c.youtube || has_files || has_calendar && c.calendar.is_some()) {
+            let mut what: Vec<&str> = if c.youtube { vec!["YouTube"] } else { vec![] };
+            if has_files {
+                what.extend(c.files.iter().map(|k| online::files_label(k)).filter(|l| *l != c.label));
+            }
+            if has_calendar && c.calendar.is_some() {
+                what.push("Calendar");
+            }
+            let about = match what.split_last() {
+                Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+                _ => what.concat(),
             };
-            let row = next(c.label, about);
+            let row = next(c.label, &about);
             row.add_prefix(&logo(c));
             let (me, n) = (self.me.clone(), nav.downgrade());
             row.connect_activated(move |_| if let (Some(a), Some(n)) = (me.upgrade(), n.upgrade()) {
@@ -677,15 +816,16 @@ impl Accounts {
             a.adding.take();
         });
         dialog.present(Some(&self.page));
-        self.adding.replace(Some(Adding { dialog, name: None, youtube: None, files: Vec::new(), go: None }));
+        self.adding.replace(Some(Adding { dialog, name: None, youtube: None, files: Vec::new(), calendar: None, go: None }));
     }
 
     /// The name of the account, when there is one already, and what it is for.
     fn chosen(&self, nav: &adw::NavigationView, c: &'static Company) {
         let here: Vec<String> = self.accounts().into_iter().filter(|a| a.company == c.id).map(|a| a.name).collect();
         let kinds = if self.cfg.sys.which("rclone") { c.files } else { &[] };
-        if here.is_empty() && !c.youtube {
-            return self.start(c, "", false, kinds.to_vec());
+        let has_calendar = c.calendar.is_some() && self.cfg.sys.which(CALENDAR);
+        if here.is_empty() && !c.youtube && !(has_calendar && !kinds.is_empty()) {
+            return self.start(c, "", false, kinds.to_vec(), has_calendar);
         }
         let page = adw::PreferencesPage::new();
         let about = if here.is_empty() { "To tell your accounts apart, like Work or Private. You can leave it empty." } else { "You have an account here already. Give this one a name, like Work or Private." };
@@ -701,9 +841,10 @@ impl Accounts {
             row
         };
         let youtube = c.youtube.then(|| switch("YouTube", if browser { "Your recommendations and subscriptions in Media" } else { "Surf, the browser, is not installed" }, browser));
-        let files: Vec<_> = kinds.iter().map(|k| (*k, switch(remote::kind(k).label, "Your files in Files", true))).collect();
+        let files: Vec<_> = kinds.iter().map(|k| (*k, switch(online::files_label(k), "Your files in Files", true))).collect();
+        let calendar = has_calendar.then(|| switch("Calendar", if c.calendar == Some(Calendars::Links) { "See your calendar in Calendar, by a link" } else { "Your calendars in Calendar, the same everywhere" }, true));
         page.add(&uses);
-        if youtube.is_some() && files.len() == 1 {
+        if youtube.iter().count() + files.len() + calendar.iter().count() > 1 && c.id != "nextcloud" {
             uses.set_description(Some("You sign in for each of them."));
         }
         let go = gui::button("Continue", "suggested-action");
@@ -715,7 +856,7 @@ impl Accounts {
 
         let check = {
             let (name, go) = (name.downgrade(), go.downgrade());
-            let rows: Vec<_> = youtube.iter().chain(files.iter().map(|f| &f.1)).map(|r| r.downgrade()).collect();
+            let rows: Vec<_> = youtube.iter().chain(files.iter().map(|f| &f.1)).chain(&calendar).map(|r| r.downgrade()).collect();
             move || {
                 let (Some(name), Some(go)) = (name.upgrade(), go.upgrade()) else { return };
                 let text = name.text().trim().to_lowercase();
@@ -725,7 +866,7 @@ impl Accounts {
         };
         check();
         let check = Rc::new(check);
-        for r in youtube.iter().chain(files.iter().map(|f| &f.1)) {
+        for r in youtube.iter().chain(files.iter().map(|f| &f.1)).chain(&calendar) {
             let check = check.clone();
             r.connect_active_notify(move |_| check());
         }
@@ -735,20 +876,21 @@ impl Accounts {
             b.emit_clicked();
         });
         let me = self.me.clone();
+        let cal = calendar.as_ref().map(|y| y.downgrade());
         let (n, y, f) = (name.downgrade(), youtube.as_ref().map(|y| y.downgrade()), files.iter().map(|(k, r)| (*k, r.downgrade())).collect::<Vec<_>>());
         go.connect_clicked(move |_| {
             let (Some(a), Some(n)) = (me.upgrade(), n.upgrade()) else { return };
             let on = |r: &glib::WeakRef<adw::SwitchRow>| r.upgrade().is_some_and(|r| r.is_active());
-            a.start(c, &n.text(), y.as_ref().is_some_and(on), f.iter().filter(|(_, r)| on(r)).map(|(k, _)| *k).collect());
+            a.start(c, &n.text(), y.as_ref().is_some_and(on), f.iter().filter(|(_, r)| on(r)).map(|(k, _)| *k).collect(), cal.as_ref().is_some_and(on));
         });
         nav.push(&adw::NavigationPage::builder().title(c.label).child(&bars(&page)).build());
         if let Some(a) = &mut *self.adding.borrow_mut() {
-            (a.name, a.youtube, a.files, a.go) = (Some(name), youtube, files, Some(go));
+            (a.name, a.youtube, a.files, a.calendar, a.go) = (Some(name), youtube, files, calendar, Some(go));
         }
     }
 
     /// Signs in to one service after the other.
-    fn start(&self, c: &'static Company, name: &str, youtube: bool, kinds: Vec<&'static str>) {
+    fn start(&self, c: &'static Company, name: &str, youtube: bool, kinds: Vec<&'static str>, calendar: bool) {
         if let Some(a) = self.adding.take() {
             a.dialog.force_close();
         }
@@ -757,10 +899,20 @@ impl Accounts {
             Ok(id) => id,
             Err(e) => return self.say(&e),
         };
-        let (me, of) = (self.me.clone(), id.clone());
+        let (me, of, of_files) = (self.me.clone(), id.clone(), id.clone());
         let files = move |_| {
-            if let (Some(a), Some(k)) = (me.upgrade(), kinds.first()) {
-                a.link(remote::kind(k), &of, &name);
+            let Some(a) = me.upgrade() else { return };
+            let (of, company, named) = (of.clone(), c.id, name.clone());
+            let then = move |a: &Accounts| {
+                if calendar {
+                    // with its files, when that went well
+                    let new = || Account { id: of.clone(), company, name: named.clone(), youtube: YouTube::Out, files: Vec::new(), calendar: None };
+                    a.link_calendar(a.accounts().into_iter().find(|a| a.id == of).unwrap_or_else(new));
+                }
+            };
+            match kinds.first() {
+                Some(k) => a.link(remote::kind(k), &of_files, &name, then),
+                None => then(&a),
             }
         };
         if youtube {

@@ -781,6 +781,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
+name = "roxmltree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -802,6 +808,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]
@@ -872,7 +879,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "splash-account"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#01b175c0051b2d3231594376385e42355bb7e60a"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#9317926e67bd35cda59a04054c1a6b829e0f9b2d"
 dependencies = [
  "argon2",
  "base64",
@@ -890,9 +897,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "splash-dav"
+version = "0.1.0"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#9317926e67bd35cda59a04054c1a6b829e0f9b2d"
+dependencies = [
+ "glib",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "splash-net",
+]
+
+[[package]]
 name = "splash-net"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#01b175c0051b2d3231594376385e42355bb7e60a"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#9317926e67bd35cda59a04054c1a6b829e0f9b2d"
 dependencies = [
  "async-channel",
  "glib",
@@ -902,7 +921,7 @@ dependencies = [
 [[package]]
 name = "splash-remote"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#01b175c0051b2d3231594376385e42355bb7e60a"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#9317926e67bd35cda59a04054c1a6b829e0f9b2d"
 dependencies = [
  "glib",
  "gtk4",
@@ -920,6 +939,7 @@ dependencies = [
  "libc",
  "serde_json",
  "splash-account",
+ "splash-dav",
  "splash-remote",
 ]
 

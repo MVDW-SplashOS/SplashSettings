@@ -2,7 +2,8 @@
 //! person ("Google", "Google Work"), whatever it is used for.
 //!
 //! What an account has is kept where the apps look for it: files in
-//! `splash-remote`'s list, with the account's id beside them, and YouTube as
+//! `splash-remote`'s list, with the account's id beside them, calendars in
+//! `splash-dav`'s (Calendar's service keeps them the same), and YouTube as
 //! the session of src/accounts.rs. Media has one session at a time; those of
 //! other accounts wait beside it. `online.json` only has the names.
 
@@ -18,22 +19,37 @@ pub struct Company {
     /// its services with files, by the names of splash-remote
     pub files: &'static [&'static str],
     pub youtube: bool,
+    pub calendar: Option<Calendars>,
 }
 
-const fn files(id: &'static str, label: &'static str, files: &'static [&'static str]) -> Company {
-    Company { id, label, files, youtube: false }
+/// How to get at the calendars of a company.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Calendars {
+    /// both ways
+    CalDav,
+    /// only to read, by an address for each
+    Links,
+}
+
+const fn files(id: &'static str, label: &'static str, files: &'static [&'static str], calendar: Option<Calendars>) -> Company {
+    Company { id, label, files, youtube: false, calendar }
 }
 
 pub const COMPANIES: [Company; 8] = [
-    Company { id: "google", label: "Google", files: &["drive"], youtube: true },
-    files("apple", "Apple", &["iclouddrive"]),
-    files("microsoft", "Microsoft", &["onedrive"]),
-    files("dropbox", "Dropbox", &["dropbox"]),
-    files("mega", "MEGA", &["mega"]),
-    files("pcloud", "pCloud", &["pcloud"]),
-    files("box", "Box", &["box"]),
-    files("nextcloud", "Nextcloud", &["nextcloud"]),
+    Company { id: "google", label: "Google", files: &["drive"], youtube: true, calendar: Some(Calendars::Links) },
+    files("apple", "Apple", &["iclouddrive"], Some(Calendars::CalDav)),
+    files("microsoft", "Microsoft", &["onedrive"], Some(Calendars::Links)),
+    files("dropbox", "Dropbox", &["dropbox"], None),
+    files("mega", "MEGA", &["mega"], None),
+    files("pcloud", "pCloud", &["pcloud"], None),
+    files("box", "Box", &["box"], None),
+    files("nextcloud", "Nextcloud", &["nextcloud"], Some(Calendars::CalDav)),
 ];
+
+/// "Nextcloud" says nothing in the account of that name.
+pub fn files_label(kind: &str) -> &'static str {
+    if kind == "nextcloud" { "Files" } else { splash_remote::kind(kind).label }
+}
 
 pub fn company(id: &str) -> Option<&'static Company> {
     COMPANIES.iter().find(|c| c.id == id)
@@ -55,6 +71,7 @@ pub struct Account {
     pub name: String,
     pub youtube: YouTube,
     pub files: Vec<Remote>,
+    pub calendar: Option<splash_dav::Account>,
 }
 
 impl Account {
@@ -68,7 +85,7 @@ impl Account {
 
     /// What it is used for.
     pub fn about(&self) -> String {
-        let on: Vec<&str> = (self.youtube == YouTube::On).then_some("YouTube").into_iter().chain(self.files.iter().filter(|r| r.shown).map(|r| r.kind.label)).collect();
+        let on: Vec<&str> = (self.youtube == YouTube::On).then_some("YouTube").into_iter().chain(self.files.iter().filter(|r| r.shown).map(|r| files_label(r.kind.id))).chain(self.calendar.as_ref().filter(|c| c.on).map(|_| "Calendar")).collect();
         if on.is_empty() { "Signed in, nothing is switched on".into() } else { on.join(", ") }
     }
 }
@@ -107,10 +124,10 @@ fn owner(store: &Store) -> Option<String> {
 }
 
 /// The accounts that are signed in to something.
-pub fn accounts(store: &Store, remotes: Vec<Remote>) -> Vec<Account> {
+pub fn accounts(store: &Store, remotes: Vec<Remote>, calendars: Vec<splash_dav::Account>) -> Vec<Account> {
     let new = |id: &str, company: &'static str, name: &str| {
         let youtube = if waiting(store, id).is_file() { YouTube::Off } else { YouTube::Out };
-        Account { id: id.into(), company, name: name.into(), youtube, files: Vec::new() }
+        Account { id: id.into(), company, name: name.into(), youtube, files: Vec::new(), calendar: None }
     };
     let mut all: Vec<Account> = names(store).iter().map(|(id, c, name)| new(id, c, name)).collect();
     if !all.iter().any(|a| a.id == "google") {
@@ -132,11 +149,21 @@ pub fn accounts(store: &Store, remotes: Vec<Remote>) -> Vec<Account> {
             }
         }
     }
+    for c in calendars {
+        if let Some(a) = all.iter_mut().find(|a| a.id == c.id) {
+            a.calendar = Some(c);
+        } else if let Some(k) = COMPANIES.iter().find(|k| c.name.starts_with(k.label)) {
+            // its name was forgotten
+            let mut a = new(&c.id, k.id, c.name[k.label.len()..].trim());
+            a.calendar = Some(c);
+            all.push(a);
+        }
+    }
     if let Some(id) = owner(store) {
         let i = all.iter().position(|a| a.id == id).or(all.iter().position(|a| a.id == "google"));
         all[i.unwrap_or(0)].youtube = YouTube::On;
     }
-    all.retain(|a| a.youtube != YouTube::Out || !a.files.is_empty());
+    all.retain(|a| a.youtube != YouTube::Out || !a.files.is_empty() || a.calendar.is_some());
     all.sort_by_key(|a| COMPANIES.iter().position(|c| c.id == a.company));
     all
 }
@@ -214,7 +241,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("splash-online-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Store(dir.clone());
-        let see = |r: Vec<Remote>| accounts(&s, r).iter().map(|a| format!("{}|{}|{:?}|{}", a.id, a.title(), a.youtube, a.about())).collect::<Vec<_>>();
+        let see = |r: Vec<Remote>| accounts(&s, r, vec![]).iter().map(|a| format!("{}|{}|{:?}|{}", a.id, a.title(), a.youtube, a.about())).collect::<Vec<_>>();
         assert!(see(vec![]).is_empty());
 
         // from before: a session, and files without an id
@@ -225,7 +252,7 @@ mod tests {
 
         // a second one: Media has one at a time, the other stays signed in
         let g = company("google").unwrap();
-        let id = add(&s, &accounts(&s, vec![]), g, " Work ").unwrap();
+        let id = add(&s, &accounts(&s, vec![], vec![]), g, " Work ").unwrap();
         assert_eq!((id.as_str(), see(vec![]).len()), ("google-2", 1));
         std::fs::write(waiting(&s, &id), "two").unwrap();
         assert_eq!(see(vec![]), ["google-2|Google Work|Off|Signed in, nothing is switched on", "google|Google|On|YouTube"]);
@@ -242,13 +269,18 @@ mod tests {
         use_youtube(&s, "google", true).unwrap();
         assert_eq!(read(), "one");
 
+        // calendars: with the others, and on their own
+        let cal = |id: &str, name: &str, on| splash_dav::Account { id: id.into(), name: name.into(), how: splash_dav::How::Links(vec![]), on };
+        let all = accounts(&s, vec![], vec![cal("google", "Google", true), cal("apple-3", "Apple Home", false)]);
+        assert_eq!(all.iter().map(|a| format!("{}|{}", a.title(), a.about())).collect::<Vec<_>>()[1..], ["Google|YouTube, Calendar", "Apple Home|Signed in, nothing is switched on"]);
+
         // out: only that one, and its place is free again
         forget_youtube(&s, &id).unwrap();
         assert_eq!((see(vec![]), read().as_str()), (vec!["google|Google|On|YouTube".to_string()], "one"));
         assert!(use_youtube(&s, &id, true).is_err());
-        assert_eq!(add(&s, &accounts(&s, vec![]), g, "Other").unwrap(), "google-3");
-        tidy(&s, &accounts(&s, vec![])).unwrap();
-        assert_eq!(add(&s, &accounts(&s, vec![]), g, "Other").unwrap(), "google-2");
+        assert_eq!(add(&s, &accounts(&s, vec![], vec![]), g, "Other").unwrap(), "google-3");
+        tidy(&s, &accounts(&s, vec![], vec![])).unwrap();
+        assert_eq!(add(&s, &accounts(&s, vec![], vec![]), g, "Other").unwrap(), "google-2");
         assert_eq!(names(&s).len(), 1);
         assert_eq!(add(&s, &[], company("apple").unwrap(), "").unwrap(), "apple");
         std::fs::remove_dir_all(dir).unwrap();

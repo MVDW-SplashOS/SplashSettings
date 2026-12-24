@@ -1288,6 +1288,189 @@ fn picture(name: &str) {
 
 /// Accounts with files: linked here, shown in Files. The signing in itself
 /// only with rclone, on a server of its own.
+/// A calendar server, as far as Settings looks: one calendar for `me`, and the
+/// address of another.
+fn calendar_server() -> u16 {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || for s in l.incoming() {
+        let Ok(mut s) = s else { return };
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let (mut head, mut len) = (String::new(), 0);
+        while r.read_line(&mut head).is_ok_and(|n| n > 2) {
+            if let Some(n) = head.lines().last().and_then(|l| l.to_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse().unwrap())) {
+                len = n;
+            }
+        }
+        let mut body = vec![0; len];
+        r.read_exact(&mut body).unwrap();
+        let body = String::from_utf8_lossy(&body);
+        let answer = |href: &str, prop: &str| ("207 Multi-Status", format!(r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><response><href>{href}</href><propstat><prop>{prop}</prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#));
+        // me:secret
+        let (status, text) = if head.starts_with("GET /team.ics") {
+            ("200 OK", "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Team & Co\r\nEND:VCALENDAR\r\n".into())
+        } else if !head.contains("Basic bWU6c2VjcmV0") {
+            ("401 Unauthorized", String::new())
+        } else if body.contains("current-user-principal") {
+            answer("/", "<current-user-principal><href>/me/</href></current-user-principal>")
+        } else if body.contains("calendar-home-set") {
+            answer("/me/", "<c:calendar-home-set><href>/cal/</href></c:calendar-home-set>")
+        } else {
+            answer("/cal/work/", "<resourcetype><collection/><c:calendar/></resourcetype><displayname>Work</displayname>")
+        };
+        let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+    });
+    port
+}
+
+/// Is there a label with this text to be seen?
+fn says(w: &gtk::Widget, text: &str) -> bool {
+    let mut c = w.first_child();
+    while let Some(x) = c {
+        if x.downcast_ref::<gtk::Label>().is_some_and(|l| l.is_mapped() && l.label() == text) || says(&x, text) {
+            return true;
+        }
+        c = x.next_sibling();
+    }
+    false
+}
+
+fn linked_calendars(app: &adw::Application) {
+    let w = world("linked-calendars");
+    w.sys.command("splash-calendar").command("rclone").command("surf-browser");
+    let port = calendar_server();
+    let conf = splash_remote::file();
+    std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+    let obscured = std::process::Command::new("rclone").args(["obscure", "secret"]).output().ok().map(|o| String::from_utf8(o.stdout).unwrap());
+    std::fs::write(&conf, format!("[Nextcloud]\ntype = webdav\nvendor = nextcloud\nurl = http://127.0.0.1:{port}/remote.php/dav/files/me\nuser = me\npass = {}\n", obscured.clone().unwrap_or_default())).unwrap();
+    let win = open(app, &w, "accounts");
+    let a = win.panel("accounts").get::<Accounts>();
+    let rows = || a.online.borrow().iter().map(|(_, r)| format!("{}: {}", r.title(), r.subtitle().unwrap_or_default())).collect::<Vec<_>>();
+    let activate = |r: &adw::ActionRow| r.emit_by_name::<()>("activated", &[]);
+    let open_account = |i: usize| {
+        let row = a.online.borrow()[i].1.clone();
+        activate(&row);
+        settle();
+        a.detail.borrow().clone().unwrap()
+    };
+    let form = || win.window.visible_dialog().filter(|d| d.title() == "Calendar").expect("the form");
+    let fill = |f: &str, v: &str| find(form().upcast_ref(), f).downcast::<adw::EntryRow>().unwrap().set_text(v);
+    let send = |f: &str| find(form().upcast_ref(), f).downcast::<adw::EntryRow>().unwrap().emit_by_name::<()>("entry-activated", &[]);
+    assert_eq!(rows(), ["Nextcloud: Files"]);
+
+    // the password of its files is good for its calendars
+    let d = open_account(0);
+    let row = d.calendar.clone().unwrap();
+    row.set_active(true);
+    if obscured.is_some() {
+        spin("no questions", || rows() == ["Nextcloud: Files, Calendar"]);
+    } else {
+        settle();
+        fill("Address", &format!("http://127.0.0.1:{port}"));
+        fill("User Name", "me");
+        fill("Password", "secret");
+        send("Password");
+        spin("linked", || rows() == ["Nextcloud: Files, Calendar"]);
+    }
+    let kept = splash_dav::accounts().unwrap();
+    assert_eq!((kept[0].id.as_str(), kept[0].name.as_str(), kept[0].on), ("nextcloud", "Nextcloud", true));
+    assert!(matches!(&kept[0].how, splash_dav::How::CalDav(l) if l.url == format!("http://127.0.0.1:{port}/remote.php/dav/") && l.pass == "secret"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(splash_dav::file()).unwrap().permissions().mode() & 0o777, 0o600);
+    // what the service says about it
+    let tell = |when, error: &str| splash_dav::tell(&[("nextcloud".to_string(), splash_dav::Went { when, error: error.into() })].into()).unwrap();
+    std::fs::create_dir_all(splash_dav::went_file().parent().unwrap()).unwrap();
+    let about = || row.subtitle().unwrap().to_string();
+    assert_eq!(about(), "In Calendar. Your events are on their way");
+    tell(glib::real_time() / 1_000_000, "");
+    spin("synced", || { a.refresh(); about() == "In Calendar. Last synced: just now" });
+    picture("linked-calendar");
+    tell(0, splash_dav::DENIED);
+    spin("denied", || { a.refresh(); about() == splash_dav::DENIED });
+    activate(&find(d.dialog.upcast_ref(), "Sign In Again…").downcast().unwrap());
+    spin("the form", || win.window.visible_dialog().is_some_and(|d| d.title() == "Calendar"));
+    fill("Password", "wrong");
+    send("Password");
+    spin("still wrong", || says(form().upcast_ref(), splash_dav::DENIED));
+    form().force_close();
+    settle();
+    // off, and on without questions
+    row.set_active(false);
+    spin("off", || rows() == ["Nextcloud: Files"]);
+    assert!(!splash_dav::accounts().unwrap()[0].on);
+    row.set_active(true);
+    spin("on", || rows() == ["Nextcloud: Files, Calendar"]);
+    d.dialog.force_close();
+    settle();
+
+    // Google: by an address, more than one
+    activate(&a.add);
+    settle();
+    let add = a.adding.borrow().as_ref().unwrap().dialog.clone();
+    picture("calendar-add");
+    activate(&find(add.upcast_ref(), "Google").downcast().unwrap());
+    settle();
+    let go = {
+        let n = a.adding.borrow();
+        let n = n.as_ref().unwrap();
+        n.youtube.as_ref().unwrap().set_active(false);
+        n.files[0].1.set_active(false);
+        assert!(n.calendar.as_ref().unwrap().is_active());
+        picture("calendar-new");
+        n.go.clone().unwrap()
+    };
+    go.emit_clicked();
+    settle();
+    picture("calendar-link");
+    fill("Address of the Calendar", "nonsense");
+    send("Address of the Calendar");
+    settle();
+    fill("Address of the Calendar", &format!("http://127.0.0.1:{port}/team.ics"));
+    send("Address of the Calendar");
+    spin("linked by an address", || rows() == ["Google: Calendar", "Nextcloud: Files, Calendar"]);
+    let d = open_account(0);
+    assert!(find(d.dialog.upcast_ref(), "Team &amp; Co").is_mapped());
+    picture("calendar-google");
+    activate(&find(d.dialog.upcast_ref(), "Add Another Calendar…").downcast().unwrap());
+    spin("the form again", || win.window.visible_dialog().is_some_and(|d| d.title() == "Calendar"));
+    fill("Address of the Calendar", &format!("http://127.0.0.1:{port}/team.ics"));
+    send("Address of the Calendar");
+    spin("not twice", || says(form().upcast_ref(), "This calendar is here already"));
+    form().force_close();
+    settle();
+    // out
+    d.sign_out.emit_clicked();
+    spin("a question", || win.window.visible_dialog().and_downcast::<adw::AlertDialog>().is_some());
+    press(&win.window, "Sign Out");
+    spin("signed out", || rows() == ["Nextcloud: Files, Calendar"] && a.detail.borrow().is_none());
+
+    // Apple: a password of its own; nothing is sent there in this test
+    activate(&a.add);
+    settle();
+    let add = a.adding.borrow().as_ref().unwrap().dialog.clone();
+    activate(&find(add.upcast_ref(), "Apple").downcast().unwrap());
+    settle();
+    let go = {
+        let n = a.adding.borrow();
+        let n = n.as_ref().unwrap();
+        n.files[0].1.set_active(false);
+        n.go.clone().unwrap()
+    };
+    go.emit_clicked();
+    settle();
+    fill("App-Specific Password", "abcd");
+    picture("calendar-apple");
+    form().force_close();
+    settle();
+    assert_eq!(rows().len(), 1);
+    splash_dav::remove("nextcloud").unwrap();
+    std::fs::remove_file(&conf).unwrap();
+    let _ = std::fs::remove_file(splash_dav::went_file());
+    spin("gone", || rows().is_empty());
+    win.window.close();
+}
+
 fn linked(app: &adw::Application) {
     use splash_remote as remote;
     let w = world("linked");
@@ -1379,7 +1562,7 @@ fn linked(app: &adw::Application) {
     // the first one has no questions
     new("Nextcloud");
     fill();
-    spin("linked", || rows() == ["Nextcloud: Nextcloud"]);
+    spin("linked", || rows() == ["Nextcloud: Files"]);
     new("Nextcloud");
     let (name, go) = { let n = a.adding.borrow(); let n = n.as_ref().unwrap(); (n.name.clone().unwrap(), n.go.clone().unwrap()) };
     assert!(!go.is_sensitive());
@@ -1387,7 +1570,7 @@ fn linked(app: &adw::Application) {
     go.emit_clicked();
     settle();
     fill();
-    spin("both", || rows() == ["Nextcloud: Nextcloud", "Nextcloud School: Nextcloud"]);
+    spin("both", || rows() == ["Nextcloud: Files", "Nextcloud School: Files"]);
     let all = remote::list();
     assert_eq!(all.iter().map(|r| (r.name.as_str(), r.account.as_str(), r.shown)).collect::<Vec<_>>(), [("Nextcloud", "nextcloud", true), ("Nextcloud School", "nextcloud-2", true)]);
     // Files has both open; one that is switched off is closed again
@@ -2590,6 +2773,7 @@ fn main() {
     }
     std::fs::write(apps.join("mimeinfo.cache"), "[MIME Cache]\nx-scheme-handler/mailto=test.One.desktop;test.Two.desktop;\n").unwrap();
     std::env::set_var("XDG_DATA_HOME", xdg.path("data"));
+    std::env::set_var("XDG_STATE_HOME", xdg.path("state"));
     std::env::set_var("XDG_CONFIG_HOME", xdg.path("config"));
     std::env::set_var("GDK_BACKEND", "x11");
     gtk::init().expect("the GUI tests need a display: run them under xvfb-run -a");
@@ -2601,7 +2785,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 34] = [
+        let scenarios: [(&str, Scenario); 35] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -2621,6 +2805,7 @@ fn main() {
             ("privacy", privacy),
             ("accounts", accounts),
             ("accounts with files", linked),
+            ("accounts with calendars", linked_calendars),
             ("SplashOS account", splash_account),
             ("new install", new_install),
             ("people", people),
