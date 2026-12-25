@@ -3033,6 +3033,14 @@ fn registry(app: &adw::Application) {
     let names = || titles(&p.rows.borrow());
     spin("the roots", || names() == ["system", "kernel"] && p.tree.n_items() == 2);
 
+    // the row with the focus goes away while there is text to select at the top: that was a crash
+    w.slow.first("registry --json list /kernel", folder("/kernel", r#","source":"/usr/share/kernel","folders":[{"name":"c","path":"/kernel/c","folders":false}]"#));
+    let focused = |n: usize| gtk::prelude::GtkWindowExt::focus(&win.window).is_some_and(|f| f == p.rows.borrow()[n] || f.is_ancestor(&p.rows.borrow()[n]));
+    assert!(p.rows.borrow()[1].grab_focus() && focused(1));
+    p.rows.borrow()[1].emit_activate();
+    spin("the folder of the kernel", || names() == ["c"]);
+    spin("the focus on the first row", || focused(0));
+
     // a path that is typed: the tree opens down to it
     p.path.set_text(" system/a/ ");
     p.path.emit_activate();

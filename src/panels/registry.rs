@@ -415,6 +415,13 @@ impl Registry {
     }
 
     fn fill(&self, l: &Listing, folder: bool) {
+        // The row with the focus goes away. Say where the focus goes, or GTK picks the
+        // text at the top, selects it, and (4.24) can crash on the row that is gone.
+        let focus = self.list.root().and_then(|r| r.focus()).filter(|f| f.is_ancestor(&self.list));
+        let row = focus.as_ref().map(|f| {
+            let same = self.shown.borrow().path == l.path;
+            self.rows.borrow().iter().position(|r| f == r || f.is_ancestor(r)).filter(|_| same).unwrap_or(0)
+        });
         while let Some(c) = self.list.first_child() {
             self.list.remove(&c);
         }
@@ -466,6 +473,9 @@ impl Registry {
                 rows.push(row);
             }
             self.list.append(&list);
+        }
+        if let Some(r) = row.and_then(|n| rows.get(n).or(rows.first())) {
+            r.grab_focus();
         }
         self.rows.replace(rows);
     }
