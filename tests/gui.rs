@@ -1086,6 +1086,109 @@ fn disks(app: &adw::Application) {
     win.window.close();
 }
 
+fn partitions(app: &adw::Application) {
+    use disk_fixture::{computer, CMDLINE, DF};
+    use splash_settings::disks::{mover, ARRANGE};
+    use splash_settings::panels::disks::{Disks, Editor};
+    use splash_settings::panels::partmap::Grip;
+    const G: u64 = 1 << 30;
+    let w = world("partitions");
+    w.sys.on("busctl --json=short call org.freedesktop.UDisks2", Out::ok(&computer().json())).on("df -B1", Out::ok(DF)).file("/proc/cmdline", CMDLINE);
+    for tool in ["resize2fs", "sfdisk", "splash-disks"] {
+        w.sys.command(tool);
+    }
+    w.sys.uid.set(1000);
+    w.sys.on("pkexec --disable-internal-agent /usr/bin/splash-disks usage", Out::ok("/dev/nvme0n1p5 21474836480 182536110080\n"));
+    let win = open(app, &w, "disks");
+    let p = win.panel("disks").get::<Disks>();
+    let editor = || -> Rc<Editor> { p.groups.borrow()[0].editor.clone().expect("a map") };
+    let debian = p.groups.borrow()[0].disk.volumes().last().unwrap().path.clone();
+    spin("drawn", || editor().map.width() > 200);
+    let e = editor();
+    assert!(!e.apply.is_visible() && e.summary.text().contains("Drag"));
+    let (from, to) = e.map.spot(&debian).unwrap();
+    let middle = (from + to) / 2.0;
+    assert_eq!([from + 2.0, middle, to - 2.0, to + 4.0, 3.0].map(|x| e.map.grip_at(x).map(|g| g.1)), [Some(Some(Grip::Start)), Some(Some(Grip::All)), Some(Some(Grip::End)), None, Some(None)], "the first one is the system's");
+    // the edge follows the pointer
+    let drag = |x: f64, dx: f64| {
+        assert!(editor().map.begin(x));
+        editor().map.update(dx / 2.0);
+        editor().map.update(dx);
+        editor().map.end();
+    };
+    drag(to - 2.0, -60.0);
+    let now = e.map.spot(&debian).unwrap();
+    assert!((now.0 - from).abs() < 0.01 && (now.1 - (to - 60.0)).abs() < 1.0, "{now:?}");
+    assert!(e.apply.is_visible() && e.summary.text().starts_with("debian: 214.7 GB → "), "{}", e.summary.text());
+    e.undo.emit_clicked();
+    assert!(!e.apply.is_visible() && e.map.wanted().is_empty());
+    assert!(!e.map.begin(3.0));
+    // to the very end of the disk
+    drag(middle, 5000.0);
+    assert_eq!(e.map.wanted()[0].end(), 500 * G - (1 << 20));
+    assert!(e.summary.text().contains("later"), "{}", e.summary.text());
+    // it is still wanted when the page is made again
+    w.sys.file("/proc/self/mountinfo", "changed");
+    w.sys.first("df -B1", Out::ok("Used Avail Mounted on\n8000000000 500000000 /run/media/me/My Stick\n"));
+    (win.panel("disks").refresh)();
+    assert!(!Rc::ptr_eq(&e, &editor()) && editor().map.wanted() == e.map.wanted());
+    let answer = |r: &str| {
+        let q = p.question.borrow().clone().expect("a question");
+        spin("asked", || q.is_mapped());
+        settle();
+        let text = q.body().to_string();
+        q.emit_by_name_with_details::<()>("response", glib::Quark::from_str(r), &[&r]);
+        q.force_close();
+        text
+    };
+    editor().apply.emit_clicked();
+    answer("cancel");
+    settle();
+    assert!(w.udisks.methods().is_empty() && editor().apply.is_visible());
+    editor().apply.emit_clicked();
+    let text = answer("ok");
+    assert!(text.contains("214.7 GB has to be moved") && !text.contains("restarts"), "{text}");
+    spin("done", || !p.busy.get());
+    assert_eq!(w.udisks.methods(), [ARRANGE]);
+    editor().undo.emit_clicked();
+
+    // with numbers: goes to the map
+    let row = p.groups.borrow()[0].volumes.last().unwrap().actions.iter().find(|a| a.0 == "resize").unwrap().1.clone();
+    adw::prelude::ActionRowExt::activate(&row);
+    let f = p.last_resize.borrow().upgrade().expect("a dialog");
+    assert!(f.before.is_visible() && !f.dialog.is_response_enabled("ok"), "{}", f.note.text());
+    f.before.set_value(50.0);
+    f.size.set_value(100.0);
+    assert!(f.dialog.is_response_enabled("ok"), "{}", f.note.text());
+    answer("ok");
+    let place = editor().map.wanted().remove(0);
+    assert_eq!((place.offset, place.size), (139 * G + (50_000_000_000 >> 20 << 20), 100_000_000_000 >> 20 << 20));
+    editor().undo.emit_clicked();
+
+    // what SplashOS uses: at the next start
+    let data = p.groups.borrow()[0].disk.volumes().nth(3).unwrap().path.clone();
+    let (from, _) = editor().map.spot(&data).unwrap();
+    drag(from + 2.0, 40.0);
+    w.udisks.replies.borrow_mut().push(Ok(("SCHEDULED",).to_variant()));
+    editor().apply.emit_clicked();
+    w.sys.file(mover::SCHEDULED, "Your Files and Apps\n");
+    assert!(answer("ok").contains("when the computer restarts"));
+    spin("done", || !p.busy.get());
+    settle();
+    assert_eq!(w.udisks.methods(), [ARRANGE], "nothing is unmounted");
+    answer("cancel");
+    assert!(!w.slow.ran("reboot now"));
+    assert!(!editor().map.begin(middle), "one at a time");
+    let waiting = p.waiting.take().unwrap();
+    assert_eq!(waiting.row.subtitle().unwrap(), "Your Files and Apps");
+    waiting.restart.emit_clicked();
+    spin("restarts", || w.slow.ran("reboot now"));
+    waiting.cancel.emit_clicked();
+    spin("cancelled", || w.slow.ran("pkexec /usr/bin/splash-disks cancel"));
+    win.window.close();
+    settle();
+}
+
 fn password(app: &adw::Application) {
     use splash_settings::polkit::Question;
     let w = world("password");
@@ -3312,7 +3415,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 39] = [
+        let scenarios: [(&str, Scenario); 40] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -3321,6 +3424,7 @@ fn main() {
             ("extra drivers", extra_drivers),
             ("drivers", drivers),
             ("disks", disks),
+            ("partitions", partitions),
             ("storage", storage),
             ("sidebar", sidebar),
             ("password", password),

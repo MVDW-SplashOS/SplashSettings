@@ -2,13 +2,16 @@
 //! mount, rename, check, format or delete it. udisks does the work; what
 //! SplashOS runs from is locked.
 
+use crate::disks::arrange::Place;
+use crate::disks::mover::{RESULT, SCHEDULED};
 use crate::disks::{self, Disk, Format, Part, Role, Step, Volume};
 use crate::gui::{self, Config};
+use crate::panels::partmap::{room, swatch, PartMap};
 use crate::panels::storage::Storage;
 use adw::prelude::*;
 use gtk::glib::{self, Variant};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 /// How often the page looks whether a disk came, went or was mounted, in
@@ -32,8 +35,18 @@ pub struct DiskGroup {
     pub erase: gtk::Button,
     pub eject: gtk::Button,
     pub volumes: Vec<VolumeRow>,
+    pub editor: Option<Rc<Editor>>,
     /// (offset, button) of the free spaces
     pub free: Vec<(u64, gtk::Button)>,
+}
+
+/// The map of a disk, and what somebody wants to change on it.
+pub struct Editor {
+    pub map: PartMap,
+    /// what would change
+    pub summary: gtk::Label,
+    pub undo: gtk::Button,
+    pub apply: gtk::Button,
 }
 
 /// The dialog for a new volume.
@@ -53,6 +66,8 @@ pub struct Resize {
     pub dialog: adw::AlertDialog,
     /// in GB
     pub size: adw::SpinRow,
+    /// in GB: where it starts, after what is in front of it
+    pub before: adw::SpinRow,
     pub note: gtk::Label,
 }
 
@@ -66,6 +81,26 @@ fn wanted(gb: f64, now: u64, (min, max): (u64, u64)) -> Option<u64> {
         _ if is(min) => Some(min),
         _ => Some((((gb * GB) as u64 >> 20) << 20).clamp(min, max)),
     }
+}
+
+/// What is to be done when the computer starts, or how that went.
+pub struct Waiting {
+    group: adw::PreferencesGroup,
+    pub row: adw::ActionRow,
+    pub cancel: gtk::Button,
+    pub restart: gtk::Button,
+}
+
+/// What a new place means, in words.
+fn change(v: &Volume, p: &Place) -> String {
+    let mut all = vec![];
+    if p.size != v.size {
+        all.push(format!("{} → {}", disks::size(v.size), disks::size(p.size)));
+    }
+    if p.offset != v.offset {
+        all.push(format!("starts {} {}", disks::size(p.offset.abs_diff(v.offset)), if p.offset < v.offset { "earlier" } else { "later" }));
+    }
+    format!("{}: {}", v.title(), all.join(", "))
 }
 
 /// What the form is for.
@@ -88,7 +123,11 @@ pub struct Disks {
     /// what can go, and the apps: below the disk they are on
     pub storage: Rc<Storage>,
     trouble: RefCell<Option<adw::PreferencesGroup>>,
-    shown: RefCell<Option<(R<Vec<Disk>>, bool)>>,
+    shown: RefCell<Option<(R<Vec<Disk>>, bool, [String; 2])>>,
+    /// what is wanted but not applied, by disk
+    wanted: Rc<RefCell<HashMap<String, Vec<Place>>>>,
+    /// the partitions change at the next start, or did not
+    pub waiting: RefCell<Option<Waiting>>,
     /// the volumes that are open
     open: Rc<RefCell<HashSet<String>>>,
     pub question: RefCell<Option<adw::AlertDialog>>,
@@ -131,6 +170,8 @@ impl Disks {
             storage: Storage::new(cfg),
             trouble: RefCell::default(),
             shown: RefCell::default(),
+            wanted: Rc::default(),
+            waiting: RefCell::default(),
             open: Rc::default(),
             question: RefCell::default(),
             last_form: RefCell::default(),
@@ -174,7 +215,7 @@ impl Disks {
         }
         *self.stamp.borrow_mut() = disks::stamp(&*self.cfg.sys);
         let advanced = self.cfg.advanced.on();
-        let now = (disks::scan(&*self.cfg.sys).map(|all| all.into_iter().filter(|d| advanced || !d.image).collect::<Vec<_>>()), advanced);
+        let now = (disks::scan(&*self.cfg.sys).map(|all| all.into_iter().filter(|d| advanced || !d.image).collect::<Vec<_>>()), advanced, [SCHEDULED, RESULT].map(|f| self.cfg.sys.read(f).unwrap_or_default()));
         if self.shown.borrow().as_ref() == Some(&now) {
             return;
         }
@@ -184,6 +225,13 @@ impl Disks {
         if let Some(g) = self.trouble.take() {
             self.content.remove(&g);
         }
+        if let Some(w) = self.waiting.take() {
+            self.content.remove(&w.group);
+        }
+        let old = self.shown.borrow().as_ref().and_then(|s| s.0.clone().ok()).unwrap_or_default();
+        // (another disk by the same name)
+        self.wanted.borrow_mut().retain(|path, _| now.0.iter().flatten().any(|d| d.path == *path && old.iter().any(|o| o.same(d))));
+        self.wait(&now.2);
         let below = [&self.storage.ideas, &self.storage.apps];
         for g in below.into_iter().filter(|g| g.parent().is_some()) {
             self.content.remove(g);
@@ -201,7 +249,7 @@ impl Disks {
         let home = |d: &Disk| d.volumes().find(|v| v.role == Some(Role::Data) && !v.mounts.is_empty()).cloned();
         let mut full = None;
         for d in now.0.iter().flatten() {
-            let g = self.group(d, advanced);
+            let g = self.group(d, advanced, !now.2[0].is_empty());
             self.content.add(&g.group);
             self.groups.borrow_mut().push(g);
             if let Some(v) = home(d).filter(|_| below[0].parent().is_none()) {
@@ -216,7 +264,58 @@ impl Disks {
         self.shown.replace(Some(now));
     }
 
-    fn group(&self, d: &Disk, advanced: bool) -> DiskGroup {
+    /// What happens at the next start, or went wrong at this one.
+    fn wait(&self, [scheduled, result]: &[String; 2]) {
+        let failed = !result.is_empty() && result != "ok";
+        if scheduled.is_empty() && !failed {
+            return;
+        }
+        let group = adw::PreferencesGroup::new();
+        let row = adw::ActionRow::builder().use_markup(false).build();
+        let (cancel, restart) = (gui::button("Cancel", ""), gui::button("Restart", "suggested-action"));
+        if scheduled.is_empty() {
+            row.set_title("The partitions were not changed");
+            row.set_subtitle(result);
+        } else {
+            row.set_title("The partitions change when the computer restarts");
+            row.set_subtitle(&scheduled.lines().collect::<Vec<_>>().join(", "));
+            row.add_suffix(&cancel);
+            row.add_suffix(&restart);
+        }
+        let me = self.me.clone();
+        cancel.connect_clicked(move |_| {
+            let Some(p) = me.upgrade() else { return };
+            let me = p.me.clone();
+            p.cfg.spawn(&["pkexec", "/usr/bin/splash-disks", "cancel"], move |out| {
+                let Some(p) = me.upgrade() else { return };
+                if !out.ok {
+                    gui::toast(&p.page, &words(out.text().trim_start_matches("ERROR ")));
+                }
+                p.refresh();
+            });
+        });
+        let me = self.me.clone();
+        restart.connect_clicked(move |_| {
+            if let Some(p) = me.upgrade() {
+                p.restart();
+            }
+        });
+        group.add(&row);
+        self.content.add(&group);
+        self.waiting.replace(Some(Waiting { group, row, cancel, restart }));
+    }
+
+    fn restart(&self) {
+        let argv: Vec<&str> = self.cfg.reboot.iter().map(String::as_str).collect();
+        let me = self.me.clone();
+        self.cfg.spawn(&argv, move |out| {
+            if let (false, Some(p)) = (out.ok, me.upgrade()) {
+                gui::toast(&p.page, "The computer could not be restarted");
+            }
+        });
+    }
+
+    fn group(&self, d: &Disk, advanced: bool, scheduled: bool) -> DiskGroup {
         let mut about = vec![disks::size(d.size), d.kind.to_string()];
         about.extend(advanced.then(|| d.device.clone()));
         about.extend(d.health.as_ref().and_then(|h| h.temperature).filter(|_| advanced).map(|t| format!("{t} °C")));
@@ -252,16 +351,21 @@ impl Disks {
             row.add_prefix(&sign);
             group.add(&row);
         }
-        if d.volumes().next().is_some() {
-            group.add(&map(d));
+        let editor = d.volumes().next().is_some().then(|| self.editor(d, scheduled));
+        if let Some((_, row)) = &editor {
+            group.add(row);
         } else {
             group.add(&adw::ActionRow::builder().title("Empty").subtitle("Erase it to make a volume for your files").build());
         }
+        let order: Vec<Place> = d.places();
         let (mut volumes, mut free) = (vec![], vec![]);
         for p in &d.parts {
             match p {
                 Part::Volume(v) if advanced || !v.hidden => {
                     let row = self.volume(d, v, advanced);
+                    if let Some(i) = order.iter().position(|p| p.path == v.path) {
+                        row.row.add_prefix(&swatch(i));
+                    }
                     group.add(&row.row);
                     volumes.push(row);
                 }
@@ -281,7 +385,118 @@ impl Disks {
                 _ => {}
             }
         }
-        DiskGroup { disk: d.clone(), group, erase, eject, volumes, free }
+        if let Some((e, _)) = &editor {
+            let rows: Vec<(String, glib::WeakRef<adw::ExpanderRow>)> = volumes.iter().map(|v: &VolumeRow| (v.volume.path.clone(), v.row.downgrade())).collect();
+            e.map.connect_clicked(move |path| {
+                if let Some(row) = rows.iter().find(|r| r.0 == path).and_then(|r| r.1.upgrade()) {
+                    row.set_expanded(!row.is_expanded());
+                    row.grab_focus();
+                }
+            });
+        }
+        DiskGroup { disk: d.clone(), group, erase, eject, volumes, free, editor: editor.map(|e| e.0) }
+    }
+
+    /// The map, with what would change below it.
+    fn editor(&self, d: &Disk, scheduled: bool) -> (Rc<Editor>, adw::PreferencesRow) {
+        let map = PartMap::new(d, scheduled);
+        let summary = gtk::Label::builder().wrap(true).xalign(0.0).hexpand(true).valign(gtk::Align::Center).css_classes(["caption"]).build();
+        let (undo, apply) = (gui::button("Undo", ""), gui::button("Apply…", "suggested-action"));
+        let line = gtk::Box::builder().spacing(6).build();
+        line.append(&summary);
+        line.append(&undo);
+        line.append(&apply);
+        let e = Rc::new(Editor { map, summary, undo, apply });
+        let can = !scheduled && d.volumes().filter_map(Volume::edit).next().is_some();
+        line.set_visible(can);
+
+        let (weak, disk, all) = (Rc::downgrade(&e), d.clone(), self.wanted.clone());
+        let show = move || {
+            let Some(e) = weak.upgrade() else { return };
+            let wanted = e.map.wanted();
+            let text: Vec<String> = wanted.iter().filter_map(|p| Some(change(find(&disk, &p.path).ok()?, p))).collect();
+            let none = text.is_empty();
+            e.undo.set_visible(!none);
+            e.apply.set_visible(!none);
+            e.summary.set_label(&if none { "Drag the edge of a partition to resize it, or its middle to move it".to_string() } else { text.join("\n") });
+            if none {
+                e.summary.add_css_class("dim-label");
+                all.borrow_mut().remove(&disk.path);
+            } else {
+                e.summary.remove_css_class("dim-label");
+                all.borrow_mut().insert(disk.path.clone(), wanted);
+            }
+        };
+        let before = self.wanted.borrow().get(&d.path).cloned();
+        if let Some(w) = before.filter(|_| can) {
+            e.map.set_wanted(&w);
+        }
+        show();
+        e.map.connect_changed(show);
+        let weak = Rc::downgrade(&e);
+        e.undo.connect_clicked(move |_| {
+            if let Some(e) = weak.upgrade() {
+                e.map.set_wanted(&[]);
+            }
+        });
+        let (me, weak, disk) = (self.me.clone(), Rc::downgrade(&e), d.clone());
+        e.apply.connect_clicked(move |_| {
+            if let (Some(p), Some(e)) = (me.upgrade(), weak.upgrade()) {
+                p.ask_arrange(&disk, e.map.wanted());
+            }
+        });
+
+        let all = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_top(14).margin_bottom(14).margin_start(14).margin_end(14).build();
+        all.append(&e.map);
+        all.append(&line);
+        all.append(&figures(d));
+        (e.clone(), adw::PreferencesRow::builder().activatable(false).focusable(false).child(&all).build())
+    }
+
+    /// The last question before partitions change.
+    fn ask_arrange(&self, d: &Disk, wanted: Vec<Place>) {
+        let plan = match d.arrange(&wanted) {
+            Ok(p) => p,
+            Err(e) => return gui::toast(&self.page, &e),
+        };
+        // (growing where it is can be done while it is used)
+        let restart = plan.restart && d.rearrange(&wanted).is_ok_and(|s| s.iter().any(|s| s.method == disks::ARRANGE));
+        let mut text: Vec<String> = vec![plan.places.iter().filter_map(|p| Some(change(find(d, &p.path).ok()?, p))).collect::<Vec<_>>().join("\n")];
+        if plan.copies > 0 {
+            text.push(format!("{} has to be moved, which can take long. When the power fails it goes on at the next start.", disks::size(plan.copies)));
+        }
+        if restart {
+            text.push("SplashOS is using this, so it is done when the computer restarts. The computer cannot be used until it is ready.".into());
+        }
+        text.push("The files stay, but something can always go wrong: copy what matters to another disk first. Connect the charger.".into());
+        let (me, disk) = (self.me.clone(), d.clone());
+        self.ask("Change the Partitions?", &text.join("\n\n"), "Change", move || {
+            let Some(p) = me.upgrade() else { return };
+            let wanted = wanted.clone();
+            let me = p.me.clone();
+            disks::on_progress(move |percent| {
+                if let Some(p) = me.upgrade().filter(|p| p.busy.get()) {
+                    p.banner.set_title(&format!("Moving partitions… {percent} %. Keep the computer on"));
+                }
+            });
+            p.go("Changing the partitions… Keep the computer on", &disk, Box::new(move |d| d.rearrange(&wanted)), move |p, replies| {
+                if !replies.iter().any(|r| r.get::<(String,)>().is_some_and(|r| r.0 == "SCHEDULED")) {
+                    return gui::toast(&p.page, "The partitions were changed");
+                }
+                let q = adw::AlertDialog::new(Some("Restart Now?"), Some("The partitions change when the computer restarts. Save your work first."));
+                q.add_responses(&[("cancel", "Later"), ("ok", "Restart")]);
+                q.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+                q.set_close_response("cancel");
+                let me = p.me.clone();
+                q.connect_response(None, move |_, r| {
+                    if let Some(p) = me.upgrade().filter(|_| r == "ok") {
+                        p.restart();
+                    }
+                });
+                q.present(Some(&p.page));
+                p.question.replace(Some(q));
+            });
+        });
     }
 
     fn volume(&self, d: &Disk, v: &Volume, advanced: bool) -> VolumeRow {
@@ -319,7 +534,7 @@ impl Disks {
             info("Device", &v.device);
             info("Partition Name", &v.part_name);
             info("UUID", &v.uuid);
-            info("Size", v.size_problem().unwrap_or(""));
+            info("Size", v.size_problem().filter(|_| !v.movable || !v.resizable).unwrap_or(""));
         }
 
         let mut actions = vec![];
@@ -349,10 +564,12 @@ impl Disks {
         action("check", "Check for Errors", "", v.can_check() && advanced, Box::new(|p, d, v| p.check(d, v)));
         let (min, max) = v.sizes().unwrap_or((v.size, v.size));
         let about = match max - v.size {
+            _ if v.movable => "With numbers, when dragging is not exact enough".to_string(),
             0 => "Make it smaller, to have room for another volume".to_string(),
             more => format!("There is {} of free space behind it", disks::size(more)),
         };
-        action("resize", "Resize…", &about, max > v.size || (min < v.size && advanced), Box::new(|p, d, v| p.ask_size(d, v)));
+        let title = if v.movable { "Resize or Move…" } else { "Resize…" };
+        action("resize", title, &about, if v.movable { v.edit().is_some() } else { max > v.size || (min < v.size && advanced) }, Box::new(|p, d, v| p.ask_size(d, v)));
         action("format", "Format…", "Deletes everything on it", !v.container, Box::new(|p, d, v| p.form(d, Job::Format(v.clone()))));
         action("delete", "Delete Partition…", "Deletes everything on it and leaves free space", v.partition && advanced, Box::new(|p, d, v| p.ask_delete(d, v)));
         VolumeRow { volume: v.clone(), row, actions }
@@ -482,29 +699,59 @@ impl Disks {
     }
 
     fn ask_size(&self, d: &Disk, v: &Volume) {
-        let Some((min, max)) = v.sizes() else { return };
+        let edit = v.edit().filter(|_| v.movable);
+        let (all, i) = (d.places(), d.places().iter().position(|p| p.path == v.path).unwrap_or(0));
+        let (lo, hi) = if edit.is_some() { room(d, &all, i) } else { (v.offset, 0) };
+        let Some((min, max)) = edit.map(|e| (e.min, if e.min == e.max { e.max } else { hi.saturating_sub(lo).max(v.size) })).or(v.sizes()) else { return };
         let now = v.size;
         let size = adw::SpinRow::with_range(min as f64 / GB, max as f64 / GB, (max as f64 / GB / 100.0).clamp(0.01, 1.0));
         size.set_title("Size in GB");
         size.set_subtitle(&format!("From {:.2} to {:.2}", min as f64 / GB, max as f64 / GB));
         size.set_digits(2);
         size.set_value(now as f64 / GB);
+        size.set_sensitive(min < max);
+        let gap = hi.saturating_sub(lo).saturating_sub(min);
+        let before = adw::SpinRow::with_range(0.0, gap as f64 / GB, (gap as f64 / GB / 100.0).clamp(0.01, 1.0));
+        before.set_title("Free space before it in GB");
+        before.set_digits(2);
+        before.set_value(v.offset.saturating_sub(lo) as f64 / GB);
+        before.set_visible(edit.is_some());
         let list = adw::PreferencesGroup::new();
+        list.add(&before);
         list.add(&size);
         let note = problem_label();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
         content.append(&list);
         content.append(&note);
-        let dialog = adw::AlertDialog::new(Some(&format!("Resize “{}”?", v.title())), Some("Its files stay. Keep the computer on until it is done."));
+        let dialog = adw::AlertDialog::new(Some(&format!("Resize “{}”?", v.title())), Some(if edit.is_some() { "Nothing changes until you apply it below the map." } else { "Its files stay. Keep the computer on until it is done." }));
         dialog.set_extra_child(Some(&content));
-        dialog.add_responses(&[("cancel", "Cancel"), ("ok", "Resize")]);
+        dialog.add_responses(&[("cancel", "Cancel"), ("ok", if edit.is_some() { "Set" } else { "Resize" })]);
         dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
         dialog.set_close_response("cancel");
-        let f = Rc::new(Resize { dialog, size, note });
+        let f = Rc::new(Resize { dialog, size, before, note });
 
-        let (weak, known) = (Rc::downgrade(&f), v.used.is_some());
+        // the place for what is in the dialog
+        let (old, movable) = (v.place(), edit.is_some());
+        let place = move |f: &Resize| {
+            let size = wanted(f.size.value(), now, (min, max)).unwrap_or(now);
+            let room = hi.saturating_sub(size) / disks::MIB * disks::MIB;
+            let offset = match lo + ((f.before.value() * GB) as u64 >> 20 << 20) {
+                o if o.abs_diff(old.offset) < disks::MIN_FREE && old.offset + size <= hi => old.offset,
+                o => o.min(room).max(lo),
+            };
+            Place { path: old.path.clone(), offset, size }
+        };
+        let (weak, known, at) = (Rc::downgrade(&f), v.used.is_some(), place.clone());
+        let (disk, volume) = (d.clone(), v.clone());
         let check = move || {
             let Some(f) = weak.upgrade() else { return };
+            if movable {
+                let p = at(&f);
+                let same = p == volume.place();
+                let wrong = disk.arrange(&[p.clone()]).err().filter(|_| !same);
+                f.dialog.set_response_enabled("ok", !same && wrong.is_none());
+                return f.note.set_text(&wrong.unwrap_or_else(|| if same { format!("It is {} now", disks::size(now)) } else { change(&volume, &p) }));
+            }
             let new = wanted(f.size.value(), now, (min, max));
             f.dialog.set_response_enabled("ok", new.is_some());
             f.note.set_text(&match new {
@@ -517,12 +764,26 @@ impl Disks {
             });
         };
         check();
-        f.size.connect_value_notify(move |_| check());
+        let c = check.clone();
+        f.size.connect_value_notify(move |_| c());
+        f.before.connect_value_notify(move |_| check());
 
         let (me, disk, path) = (self.me.clone(), d.clone(), v.path.clone());
         let keep = RefCell::new(Some(f.clone()));
         f.dialog.connect_response(None, move |_, r| {
             let (Some(p), Some(f)) = (me.upgrade(), keep.take()) else { return };
+            if movable && r == "ok" {
+                let groups = p.groups.borrow();
+                let Some(e) = groups.iter().find(|g| g.disk.path == disk.path).and_then(|g| g.editor.clone()) else { return };
+                drop(groups);
+                let mut all = e.map.wanted();
+                all.retain(|w| w.path != path);
+                all.push(place(&f));
+                if disk.arrange(&all).is_err() {
+                    all = vec![place(&f)];
+                }
+                return e.map.set_wanted(&all);
+            }
             let Some(new) = wanted(f.size.value(), now, (min, max)).filter(|_| r == "ok") else { return };
             let path = path.clone();
             p.go("Resizing… Keep the computer on", &disk, Box::new(move |d| find(d, &path)?.resize(new)), |p, _| gui::toast(&p.page, "It has its new size"));
@@ -684,47 +945,8 @@ fn gauge(full: f64, almost: bool) -> gtk::Box {
     both
 }
 
-/// The disk as a bar, the volumes in their order, with what its colours are
-/// and how much there is of each.
-fn map(d: &Disk) -> adw::PreferencesRow {
-    let total = d.size.max(1) as f64;
-    // each with its share of the disk and how much of it is in use
-    let parts: Vec<(f64, Ink, f64)> = d
-        .parts
-        .iter()
-        .filter_map(|p| match p {
-            Part::Volume(v) if v.container => None,
-            Part::Volume(v) => Some(match v.used {
-                Some(u) => (v.size as f64 / total, Ink::Left, u as f64 / v.size.max(1) as f64),
-                None => (v.size as f64 / total, Ink::Unknown, 0.0),
-            }),
-            Part::Free { size, .. } => Some((*size as f64 / total, Ink::Unassigned, 0.0)),
-        })
-        .collect();
-    let bar = gtk::DrawingArea::builder().content_height(16).hexpand(true).accessible_role(gtk::AccessibleRole::Img).build();
-    let text: Vec<String> = d.volumes().filter(|v| !v.container).map(|v| format!("{}, {}", v.title(), v.about())).collect();
-    bar.update_property(&[gtk::accessible::Property::Label(&text.join("; "))]);
-    // the colour to draw in
-    bar.add_css_class("accent");
-    bar.set_draw_func(move |w, cr, width, height| {
-        const GAP: f64 = 2.0;
-        const LEAST: f64 = 4.0;
-        let h = f64::from(height);
-        round(cr, width.into(), h);
-        // small ones can be seen too: the others share what is left
-        let room = (f64::from(width) - GAP * (parts.len() as f64 - 1.0) - LEAST * parts.len() as f64).max(0.0);
-        let sum: f64 = parts.iter().map(|p| p.0).sum::<f64>().max(f64::MIN_POSITIVE);
-        let mut x = 0.0;
-        for (share, ink, used) in &parts {
-            let wide = LEAST + room * share / sum;
-            for (ink, wide) in [(*ink, wide), (Ink::Used, wide * used.clamp(0.0, 1.0))] {
-                ink.set(w, cr);
-                cr.rectangle(x, 0.0, wide, h);
-                let _ = cr.fill();
-            }
-            x += wide + GAP;
-        }
-    });
+/// What there is of everything on a disk.
+fn figures(d: &Disk) -> gtk::Box {
     let figures = gtk::Box::builder().spacing(12).homogeneous(true).build();
     for (name, ink, bytes) in figures_of(d) {
         let figure = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -751,10 +973,7 @@ fn map(d: &Disk) -> adw::PreferencesRow {
         });
         figures.append(&figure);
     }
-    let all = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_top(14).margin_bottom(14).margin_start(14).margin_end(14).build();
-    all.append(&bar);
-    all.append(&figures);
-    adw::PreferencesRow::builder().activatable(false).focusable(false).child(&all).build()
+    figures
 }
 
 /// The numbers below the bar, without those that are nothing.

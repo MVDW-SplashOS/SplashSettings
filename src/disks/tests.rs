@@ -304,3 +304,185 @@ fn after_a_failure() {
     assert!(calls == ["Filesystem.Unmount"] && out.is_err());
     assert_eq!(run_with("", Ok(().to_variant())).1.unwrap().len(), 6);
 }
+
+mod arranging {
+    use super::super::arrange::{agreed, Op, Place, Plan};
+    use super::*;
+    use crate::panels::partmap::{dragged, room, Grip};
+
+    const G: u64 = 1 << 30;
+
+    /// With the helper and its tools. What it says about how full they are.
+    fn able(c: &Computer) -> Vec<Disk> {
+        let f = FakeSys::new();
+        for tool in ["resize2fs", "btrfs", "sfdisk", "splash-disks"] {
+            f.command(tool);
+        }
+        f.uid.set(1000);
+        f.on("busctl", Out::ok(&c.json())).on("df", Out::ok(DF)).file("/proc/cmdline", CMDLINE);
+        f.on("pkexec", Out::ok(&format!("/dev/nvme0n1p5 {} {}\n/dev/nvme0n1p4 1 1\n", 20 * G, 170 * G)));
+        scan(&f).unwrap()
+    }
+
+    fn ssd(c: &Computer) -> Disk {
+        able(c).remove(0)
+    }
+
+    fn at(d: &Disk, dev: &str, offset: u64, size: u64) -> Place {
+        Place { path: vol(d, dev).path, offset, size }
+    }
+
+    /// Played on the table: at no time two are in the same place, and
+    /// nothing is copied over another one.
+    fn play(d: &Disk, plan: &Plan) -> Vec<(u32, u64, u64)> {
+        let mut now: Vec<(u32, u64, u64)> = d.volumes().map(|v| (v.number, v.offset, v.size)).collect();
+        let mut fs: Vec<(u32, u64)> = d.volumes().map(|v| (v.number, v.size)).collect();
+        let free = |now: &[(u32, u64, u64)], n: u32, o: u64, s: u64| assert!(now.iter().all(|p| p.0 == n || o >= p.1 + p.2 || p.1 >= o + s), "{n} over another one: {now:?}");
+        for op in &plan.ops {
+            let n = op.number();
+            let i = now.iter().position(|p| p.0 == n).unwrap();
+            match *op {
+                Op::Copy { from, to, size, .. } => {
+                    assert_eq!((from, size), (now[i].1, now[i].2));
+                    free(&now, n, to, size);
+                }
+                Op::Table { offset, size, .. } => {
+                    free(&now, n, offset, size);
+                    now[i] = (n, offset, size);
+                }
+                Op::Fs { size, .. } => fs[i].1 = if size == 0 { now[i].2 } else { size },
+                _ => {}
+            }
+            assert!(fs[i].1 <= now[i].2, "the file system fits: {op:?}");
+        }
+        for (f, n) in fs.iter().zip(&now) {
+            assert_eq!(f.1, n.2, "and fills its partition");
+        }
+        now
+    }
+
+    #[test]
+    fn what_can_change() {
+        let d = ssd(&computer());
+        let can: Vec<_> = d.volumes().map(|v| v.edit().map(|e| (e.moves, e.min != e.max, e.in_use))).collect();
+        assert_eq!(can, [None, None, None, Some((true, true, true)), Some((true, true, false))], "the files and apps, and Debian");
+        let debian = vol(&d, "nvme0n1p5");
+        assert_eq!((debian.used, debian.about().as_str()), (Some(20 * G), "ext4 · 21.5 GB of 214.7 GB used, 182.5 GB free · Not mounted"));
+        assert!(debian.edit().unwrap().min > 22 * G, "its files have to fit");
+        assert_eq!(vol(&d, "nvme0n1p4").used, Some(10_000_000_000), "df knows better");
+        // FAT can be moved, not resized; and nothing without the boot manager
+        let stick = able(&computer()).pop().unwrap();
+        let e = vol(&stick, "sda1").edit();
+        assert_eq!(e, None.or(Some(super::super::arrange::Edit { moves: true, min: 8 * G, max: 8 * G, in_use: false })));
+        let mut c = computer();
+        c.0.remove("/org/freedesktop/UDisks2/block_devices/nvme0n1p2");
+        assert!(able(&c).iter().flat_map(Disk::volumes).all(|v| !v.movable));
+    }
+
+    #[test]
+    fn room_from_the_one_in_front() {
+        // Debian in front of the files and apps, as on many computers
+        let mut c = computer();
+        let drive = "drives/SSD";
+        c.part("nvme0n1", "nvme0n1p5", drive, (39 * G, 200 * G), ("ext4", "debian"), &[]);
+        c.part("nvme0n1", "nvme0n1p4", drive, (239 * G, 100 * G), ("ext4", "splashos-data"), &["/var"]);
+        let d = ssd(&c);
+        let wanted = [at(&d, "nvme0n1p5", 39 * G, 100 * G), at(&d, "nvme0n1p4", 139 * G, 200 * G)];
+        let plan = d.arrange(&wanted).unwrap();
+        assert!(plan.restart && plan.copies == 100 * G);
+        let ops: Vec<String> = plan.ops.iter().map(|o| o.to_json()[0].as_str().unwrap().to_string() + &o.number().to_string()).collect();
+        assert_eq!(ops, ["check5", "fs5", "table5", "copy4", "table4", "fs5", "table4", "check4", "fs4"]);
+        let now = play(&d, &plan);
+        assert!(now.contains(&(5, 39 * G, 100 * G)) && now.contains(&(4, 139 * G, 200 * G)));
+        // nothing is unmounted for what comes at the next start
+        assert_eq!(methods(&d.rearrange(&wanted)), [ARRANGE]);
+        // the helper comes to the same plan, and not when the disk is another
+        let request = d.request(&wanted).to_string();
+        assert_eq!(agreed(&able(&c), &request).unwrap().1, plan);
+        assert!(agreed(&able(&computer()), &request).is_err() && agreed(&able(&c), "{}").is_err());
+    }
+
+    #[test]
+    fn any_order() {
+        // four in a row, to every place that is allowed
+        let mut c = computer();
+        for (n, o) in [(1, 1), (2, 3), (3, 6), (4, 10)] {
+            c.part("sda", &format!("sda{n}"), STICK, (o * G, 2 * G), ("ext4", &format!("v{n}")), &[]);
+        }
+        let d = able(&c).pop().unwrap();
+        let mut played = 0;
+        for a in 0..=2u64 {
+            for b in 2..=6 {
+                for e in 4..=9 {
+                    for f in 6..=14 {
+                        for sizes in [[2, 2, 2, 2], [1, 2, 3, 2], [2, 1, 1, 2], [1, 3, 1, 1]] {
+                            let wanted: Vec<Place> = [a, b, e, f].iter().zip(sizes).enumerate().map(|(i, (o, s))| at(&d, &format!("sda{}", i + 1), (o * G).max(MIB), if *o == 0 { s * G - MIB } else { s * G })).collect();
+                            let fits = wanted.windows(2).all(|w| w[0].end() <= w[1].offset) && wanted[3].end() <= 16 * G;
+                            match d.arrange(&wanted) {
+                                Ok(plan) => {
+                                    assert!(fits);
+                                    let now = play(&d, &plan);
+                                    assert!(wanted.iter().zip(&now).all(|(w, n)| (w.offset, w.size) == (n.1, n.2)));
+                                    played += 1;
+                                }
+                                Err(e) => assert!(!fits || e == "Nothing is different", "{e} {wanted:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(played > 100, "{played}");
+    }
+
+    #[test]
+    fn what_is_refused() {
+        let d = ssd(&computer());
+        let no = |dev: &str, offset: u64, size: u64| d.arrange(&[at(&d, dev, offset, size)]).unwrap_err();
+        assert!(no("nvme0n1p3", 9 * G, 20 * G).contains("cannot be changed"), "the system");
+        assert!(no("nvme0n1p5", 139 * G, 10 * G).contains("size"), "its files do not fit");
+        assert!(no("nvme0n1p5", 138 * G, 200 * G).contains("no room"), "over the one in front");
+        assert!(no("nvme0n1p5", 301 * G, 200 * G).contains("no room"), "over the end");
+        assert!(no("nvme0n1p5", 139 * G + 5, 200 * G).contains("cannot be there") && no("nvme0n1p5", 139 * G + MIB, 200 * G).contains("cannot be there"));
+        assert_eq!(d.arrange(&[vol(&d, "nvme0n1p5").place()]).unwrap_err(), "Nothing is different");
+        let twice = at(&d, "nvme0n1p5", 200 * G, 200 * G);
+        assert!(d.arrange(&[twice.clone(), twice]).is_err());
+        // only another size, where it is: udisks can do that
+        assert_eq!(methods(&d.rearrange(&[at(&d, "nvme0n1p5", 139 * G, 300 * G)])), ["Filesystem.Repair", "Partition.Resize", "Filesystem.Resize"]);
+        // a mounted stick is unmounted for it, and mounted again
+        let stick = able(&computer()).pop().unwrap();
+        let steps = stick.rearrange(&[at(&stick, "sda1", 4 * G, 8 * G)]);
+        assert_eq!(methods(&steps), ["Filesystem.Unmount", ARRANGE, "Filesystem.Mount"]);
+        assert!(stick.arrange(&[at(&stick, "sda1", 4 * G, 8 * G)]).unwrap().ops.contains(&Op::Start { n: 1 }), "FAT says where it starts");
+    }
+
+    #[test]
+    fn dragging() {
+        let d = ssd(&computer());
+        let all = d.places();
+        let was = all[4].clone();
+        let drag = |grip, by: i64| dragged(&d, &all, 4, &was, grip, by as f64 * G as f64, G as f64).unwrap();
+        let end = d.span().1;
+        assert_eq!(room(&d, &all, 4), (139 * G, end));
+        assert_eq!(drag(Grip::End, -50), Place { size: 150 * G, ..was.clone() });
+        assert_eq!(drag(Grip::End, 1000).end(), end, "to the end of the disk, not further");
+        assert_eq!(drag(Grip::End, -1000).size, vol(&d, "nvme0n1p5").edit().unwrap().min, "not smaller than its files");
+        assert_eq!(drag(Grip::All, 60), Place { offset: 199 * G, ..was.clone() });
+        assert_eq!((drag(Grip::All, -60), drag(Grip::All, 1000).end()), (was.clone(), end));
+        let p = drag(Grip::Start, 60);
+        assert_eq!((p.offset, p.end()), (199 * G, was.end()));
+        // everything it can be dragged to is allowed
+        for grip in [Grip::Start, Grip::All, Grip::End] {
+            for by in -300..300 {
+                let p = drag(grip, by);
+                assert!(p == was || d.arrange(&[p.clone()]).is_ok(), "{grip:?} {by} {p:?}");
+            }
+        }
+        // the files and apps lie between two others
+        let was = all[3].clone();
+        assert_eq!(dragged(&d, &all, 3, &was, Grip::All, 9e9, 1.0), Some(was.clone()));
+        assert!(dragged(&d, &all, 2, &all[2], Grip::All, 9e9, 1.0).is_none(), "not the system");
+        let smaller = dragged(&d, &all, 3, &was, Grip::Start, 20.0 * G as f64, 1.0).unwrap();
+        assert_eq!((smaller.offset, smaller.end()), (59 * G, was.end()));
+    }
+}

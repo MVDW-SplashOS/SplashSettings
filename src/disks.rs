@@ -10,10 +10,14 @@ use gtk::glib::{self, prelude::*, Variant};
 use serde_json::Value;
 use std::collections::HashMap;
 
+pub mod arrange;
+pub mod mover;
+pub mod superblock;
+
 const NAME: &str = "org.freedesktop.UDisks2";
-const MIB: u64 = 1 << 20;
+pub const MIB: u64 = 1 << 20;
 /// Smaller gaps are alignment.
-const MIN_FREE: u64 = 16 * MIB;
+pub const MIN_FREE: u64 = 16 * MIB;
 /// mkfs.fat and MBR partition tables end here.
 const TIB2: u64 = 2 << 40;
 /// Between a file system and the end of its partition, while that shrinks:
@@ -76,6 +80,10 @@ fn next(call: Call, mut steps: std::vec::IntoIter<Step>, mut replies: Vec<Varian
     }));
 }
 
+/// The step that is not udisks': partitions that move (disks/mover.rs). Its
+/// parameter is the plan.
+pub const ARRANGE: &str = "Helper.Arrange";
+
 /// Runs a step; the reply comes back on the main loop.
 pub type Call = std::rc::Rc<dyn Fn(Step, Box<dyn FnOnce(R<Variant>)>)>;
 
@@ -83,6 +91,9 @@ pub fn real() -> Call {
     use gtk::gio;
     std::rc::Rc::new(|step, done| {
         glib::spawn_future_local(async move {
+            if step.method == ARRANGE {
+                return done(arrange_real(&step).await);
+            }
             let (interface, method) = step.method.rsplit_once('.').expect("Interface.Method");
             let words = |e: glib::Error| {
                 let mut e = e;
@@ -101,6 +112,41 @@ pub fn real() -> Call {
     })
 }
 
+thread_local! {
+    static PROGRESS: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(i32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called with the percentage while partitions are moved.
+pub fn on_progress(f: impl Fn(i32) + 'static) {
+    PROGRESS.set(Some(std::rc::Rc::new(f)));
+}
+
+/// The helper with a plan; the reply is its last word: DONE or SCHEDULED.
+async fn arrange_real(step: &Step) -> R<Variant> {
+    use gtk::gio::{self, prelude::DataInputStreamExtManual};
+    let plan: String = step.params.child_value(0).get().ok_or("This is not a plan")?;
+    let words = |e: glib::Error| e.message().to_string();
+    let argv: Vec<&std::ffi::OsStr> = ["pkexec", "/usr/bin/splash-disks", "apply", &plan].into_iter().map(AsRef::as_ref).collect();
+    let child = gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE).map_err(words)?;
+    let out = gio::DataInputStream::new(&child.stdout_pipe().ok_or("The helper does not answer")?);
+    let mut last = String::new();
+    while let Some(line) = out.read_line_utf8_future(glib::Priority::DEFAULT).await.map_err(words)? {
+        let progress = line.strip_prefix("PROGRESS ").and_then(|p| p.parse().ok());
+        match (progress, PROGRESS.with_borrow(Clone::clone)) {
+            (Some(p), Some(f)) => f(p),
+            (Some(_), None) => {}
+            _ => last = line.to_string(),
+        }
+    }
+    child.wait_future().await.map_err(words)?;
+    match last.strip_prefix("ERROR ") {
+        Some(e) => Err(e.into()),
+        None if child.is_successful() => Ok((last,).to_variant()),
+        // pkexec: closed, or a wrong password
+        None => Err("Not authorized".into()),
+    }
+}
+
 /// What a volume of SplashOS is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Role {
@@ -116,6 +162,8 @@ pub struct Volume {
     pub path: String,
     /// /dev/sda1
     pub device: String,
+    /// its number in the partition table
+    pub number: u32,
     pub offset: u64,
     pub size: u64,
     /// ext4, vfat, ...; empty: nothing known on it
@@ -138,9 +186,9 @@ pub struct Volume {
     pub inside: Vec<String>,
     /// an encrypted one that is unlocked
     pub unlocked: bool,
-    /// bytes in use, while mounted
+    /// bytes in use, as far as that is known
     pub used: Option<u64>,
-    /// bytes that files can still take, while mounted. Less than what is not
+    /// bytes that files can still take. Less than what is not
     /// in use: the file system keeps some for itself
     pub left: Option<u64>,
     pub role: Option<Role>,
@@ -149,6 +197,8 @@ pub struct Volume {
     pub locked: Option<&'static str>,
     /// a partition with a file system SplashOS can resize
     pub resizable: bool,
+    /// a partition that can be somewhere else on the disk
+    pub movable: bool,
     /// how large the partition can get where it is
     pub max: u64,
 }
@@ -281,8 +331,9 @@ impl Volume {
         }
     }
 
-    pub fn about(&self) -> String {
-        let fs = match (self.fs.as_str(), self.usage.as_str()) {
+    /// What is on it: "ext4", "Encrypted", ...
+    pub fn kind(&self) -> &str {
+        match (self.fs.as_str(), self.usage.as_str()) {
             _ if self.container => "Extended partition",
             ("vfat", _) => "FAT",
             ("exfat", _) => "exFAT",
@@ -290,11 +341,15 @@ impl Volume {
             (_, "crypto") => "Encrypted",
             ("", _) => "Not formatted",
             (fs, _) => fs,
-        };
+        }
+    }
+
+    pub fn about(&self) -> String {
+        let fs = self.kind();
+        let not = if self.filesystem && self.mounts.is_empty() && self.locked.is_none() { " · Not mounted" } else { "" };
         match (self.used, self.left) {
-            (Some(u), Some(l)) => format!("{fs} · {} of {} used, {} free", size(u), size(self.size), size(l)),
-            _ if self.filesystem && self.mounts.is_empty() && self.locked.is_none() => format!("{fs} · {} · Not mounted", size(self.size)),
-            _ => format!("{fs} · {}", size(self.size)),
+            (Some(u), Some(l)) => format!("{fs} · {} of {} used, {} free{not}", size(u), size(self.size), size(l)),
+            _ => format!("{fs} · {}{not}", size(self.size)),
         }
     }
 
@@ -305,7 +360,8 @@ impl Volume {
     }
 
     pub fn almost_full(&self) -> bool {
-        self.full().is_some_and(|f| f >= 0.9) && self.left.is_some_and(|l| l < PLENTY)
+        // (nothing is written to one that is not mounted)
+        !self.mounts.is_empty() && self.full().is_some_and(|f| f >= 0.9) && self.left.is_some_and(|l| l < PLENTY)
     }
 
     pub fn can_check(&self) -> bool {
@@ -395,18 +451,22 @@ impl Volume {
             return None;
         }
         let max = if self.max >= self.size + MIN_FREE { self.max } else { self.size };
+        Some((if data { self.size } else { self.least() }, max))
+    }
+
+    /// The smallest it can get.
+    fn least(&self) -> u64 {
         // what a file system needs for itself comes on top of the files;
         // when they do not fit after all, the file system refuses
         let least = MARGIN + if self.fs == "btrfs" { 256 * MIB } else { 32 * MIB };
         let min = match self.used {
-            _ if data => self.size,
             // (btrfs takes its room in large pieces, some of them twice)
             Some(u) if self.fs == "btrfs" => least.max(u + u / 10 + (self.size / 4).min(3 << 30)),
             Some(u) => least.max(u + u / 10 + (self.size / 20).min(1 << 30)),
             None => least,
         };
         let min = min.div_ceil(MIB) * MIB;
-        Some((if min + MIN_FREE <= self.size { min } else { self.size }, max))
+        if min + MIN_FREE <= self.size { min } else { self.size }
     }
 
     /// Why somebody who looks for it cannot resize this one.
@@ -688,6 +748,18 @@ pub fn scan(sys: &dyn Sys) -> R<Vec<Disk>> {
             v.resizable &= v.fs != "btrfs" || ids.iter().filter(|i| **i == v.uuid).count() == 1;
         }
     }
+    // moving keeps its journal with the boot manager: it goes on at the next
+    // start when the power fails
+    let store = disks.iter().flat_map(Disk::volumes).any(|v| v.role == Some(Role::BootManager) && v.fs == "ext4");
+    let tools = store && sys.which("sfdisk") && sys.which(mover::PROGRAM);
+    for d in disks.iter_mut() {
+        let read_only = d.read_only;
+        for p in d.parts.iter_mut() {
+            if let Part::Volume(v) = p {
+                v.movable = tools && v.partition && v.number > 0 && !v.container && !v.contained && !read_only;
+            }
+        }
+    }
     usage(sys, &mut disks);
     Ok(disks)
 }
@@ -706,6 +778,7 @@ fn volume(path: &str, o: &Object) -> Volume {
     Volume {
         path: path.into(),
         device: bytes(o.get("Block", "PreferredDevice")),
+        number: o.num("Partition", "Number") as u32,
         offset: o.num("Partition", "Offset"),
         size: o.num("Block", "Size").max(o.num("Partition", "Size")),
         fs: block("IdType"),
@@ -726,6 +799,7 @@ fn volume(path: &str, o: &Object) -> Volume {
         hidden: o.is("Block", "HintIgnore") || kind == BIOS_BOOT || matches!(role, Some(Role::Logs | Role::BootManager | Role::Efi)),
         locked: None,
         resizable: false,
+        movable: false,
         max: 0,
     }
 }
@@ -831,8 +905,23 @@ fn health(drive: &Object) -> Option<Health> {
     None
 }
 
-/// How full the mounted ones are.
+/// How full they are: `df` for the mounted ones, the superblock for others.
 fn usage(sys: &dyn Sys, disks: &mut [Disk]) {
+    mounted_usage(sys, disks);
+    if !sys.which(mover::PROGRAM) {
+        return;
+    }
+    let known = mover::usage(sys);
+    for p in disks.iter_mut().flat_map(|d| d.parts.iter_mut()) {
+        if let Part::Volume(v) = p {
+            if let Some((used, left)) = known.get(&v.device).filter(|_| v.used.is_none()) {
+                (v.used, v.left) = (Some(*used), Some(*left));
+            }
+        }
+    }
+}
+
+fn mounted_usage(sys: &dyn Sys, disks: &mut [Disk]) {
     let volumes = || disks.iter().flat_map(Disk::volumes).filter_map(|v| v.mounts.first().cloned());
     let mounts: Vec<String> = volumes().collect();
     if mounts.is_empty() {

@@ -94,7 +94,7 @@ impl<'a> Helper<'a> {
 
     /// The boot manager partition, mounted (where it already is, or under
     /// mount_dir until [`Helper::finish`]).
-    fn bm(&mut self) -> R<(PathBuf, String)> {
+    pub(crate) fn bm(&mut self) -> R<(PathBuf, String)> {
         let dev = self.bm_device()?;
         let at = self.sys.run("findmnt", &["-nro", "TARGET", "-S", &dev]).text().lines().next().unwrap_or("").to_string();
         if !at.is_empty() {

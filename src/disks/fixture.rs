@@ -36,7 +36,7 @@ impl Computer {
         let usage = if fs.0.is_empty() { "" } else { "filesystem" };
         self.block(dev, at.1, drive, &[("IdType", json!(fs.0)), ("IdLabel", json!(fs.1)), ("IdUsage", json!(usage)), ("IdUUID", json!(format!("uuid-{dev}")))]);
         let o = format!("block_devices/{dev}");
-        self.set(&o, "Partition", &[("Table", json!(format!("{B}{disk}"))), ("Offset", json!(at.0)), ("Size", json!(at.1))]);
+        self.set(&o, "Partition", &[("Table", json!(format!("{B}{disk}"))), ("Offset", json!(at.0)), ("Size", json!(at.1)), ("Number", json!(dev.rsplit(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<u32>().unwrap()))]);
         if !fs.0.is_empty() {
             self.set(&o, "Filesystem", &[]);
             self.mounts(dev, mounts);

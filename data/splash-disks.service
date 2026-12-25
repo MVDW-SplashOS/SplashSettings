@@ -1,0 +1,19 @@
+[Unit]
+Description=Partitions that are moved before SplashOS uses them
+Documentation=https://github.com/MVDW-SplashOS/SplashSettings
+DefaultDependencies=no
+After=systemd-udevd.service systemd-udev-trigger.service systemd-remount-fs.service
+# (systemd-fsck@ waits for this target, when it is there)
+Wants=local-fs-pre.target
+Before=local-fs-pre.target var.mount var-log.mount shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/splash-disks boot
+# a large partition takes hours
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=local-fs.target

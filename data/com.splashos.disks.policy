@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>SplashOS</vendor>
+  <vendor_url>https://splashos.com</vendor_url>
+  <!-- it takes nothing from who runs it, and only says how full partitions are -->
+  <action id="com.splashos.disks.usage">
+    <description>See how full the partitions are</description>
+    <message>Authentication is required to see how full the partitions are</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/splash-disks</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">usage</annotate>
+  </action>
+  <action id="com.splashos.disks.apply">
+    <description>Move and resize partitions</description>
+    <message>Authentication is required to change the partitions of a disk</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/splash-disks</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apply</annotate>
+  </action>
+  <action id="com.splashos.disks.cancel">
+    <description>Cancel a change of the partitions</description>
+    <message>Authentication is required to cancel the change of the partitions</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/splash-disks</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">cancel</annotate>
+  </action>
+</policyconfig>

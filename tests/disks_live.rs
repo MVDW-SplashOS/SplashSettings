@@ -127,8 +127,11 @@ fn other_sizes(fs: &str, removable: bool) {
     go("all", vol().resize(vol().sizes().unwrap().1)).unwrap();
     go("unmount", vol().unmount()).unwrap();
     let before = vol().size;
-    assert!(go("too small", vol().resize(vol().sizes().unwrap().0.max(100 * M))).is_err() || fs == "btrfs");
-    assert_eq!((vol().size, vol().mounts.len()), (before, 0));
+    // (with splash-disks it is known how full it is, and the smallest size is one that fits)
+    if vol().used.is_none() {
+        assert!(go("too small", vol().resize(vol().sizes().unwrap().0.max(100 * M))).is_err() || fs == "btrfs");
+        assert_eq!((vol().size, vol().mounts.len()), (before, 0));
+    }
     go("mount", vol().mount()).unwrap();
     whole(&vol());
     // room for another one, and that one is in the way

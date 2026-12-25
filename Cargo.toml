@@ -18,6 +18,10 @@ name = "splash-update"
 path = "src/bin/splash-update.rs"
 
 [[bin]]
+name = "splash-disks"
+path = "src/bin/splash-disks.rs"
+
+[[bin]]
 name = "splash-devices"
 path = "src/bin/splash-devices.rs"
 

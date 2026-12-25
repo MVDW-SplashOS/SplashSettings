@@ -261,13 +261,35 @@ everything with a SplashOS label. A disk with something locked cannot be
 erased. Right before a change the disks are read again, and nothing happens
 when it is not the same disk any more. Making encrypted volumes is not there yet.
 
-ext4 and Btrfs volumes can be resized when nothing is moved for it: smaller,
-or larger into the free space directly behind them. Shrinking does the file
-system first and then the partition, growing the other way round, so a stop
-half way loses nothing. ext4 is unmounted and checked before it shrinks. The
-volume with the files and apps (`splashos-data`) can grow while the system
-runs; nothing else of the system can be resized. FAT and NTFS need tools that
-are not in the image.
+### Moving and resizing
+
+The map of a disk (`src/panels/partmap.rs`) can be edited: drag an edge to
+resize a partition, its middle to move it, or use "Resize or Move…" for exact
+numbers. Nothing changes until Apply, and several changes go together. ext4 and
+Btrfs can get another size, FAT, exFAT and NTFS can only move. The system,
+the boot manager, EFI and swap stay where they are.
+
+udisks can resize but not move, so that is the work of the root helper
+`splash-disks` (pkexec; `src/disks/mover.rs`):
+
+- `usage` says how full partitions are that are not mounted, from their
+  superblocks (no password; it takes nothing from who runs it).
+- `apply PLAN` gets the disk as the page saw it and as it should be, looks at
+  the disk again, makes the plan itself (`src/disks/arrange.rs`) and refuses
+  when the disk is another one or anything does not fit.
+- `boot` (`splash-disks.service`) does what could not be done while SplashOS
+  ran, before /var is mounted, and restarts. `cancel` takes that back.
+
+A partition only moves into free space or over itself, in pieces that are never
+larger than the distance, and its place in the partition table changes when the
+copy is complete. How far it is stands in a journal on the boot manager's
+partition (`splashos/partitions.json`), so after a power cut it goes on at the
+next start. When the disk gives errors the copy is put back.
+
+One volume that only changes size where it is goes through udisks: smaller does
+the file system first, larger the partition first. `splashos-data` can grow
+that way while the system runs. Without `splash-disks`, `sfdisk` or the boot
+manager's partition nothing can be moved.
 
 ## Passwords
 
@@ -300,10 +322,11 @@ An image or patch can also be installed from a file.
 cargo build --release --offline     # crates are vendored (vendor/)
 ```
 
-It installs `splash-settings`, `splash-accounts`, `splash-users`, `splash-update`, `splash-devices` and `splash-drivers`, plus the files in `data/`:
+It installs `splash-settings`, `splash-accounts`, `splash-users`, `splash-update`, `splash-devices`, `splash-disks` and `splash-drivers`, plus the files in `data/`:
 - the desktop entry and the D-Bus service files
-- the polkit actions for `splash-update`, `splash-devices` and `splash-users`
+- the polkit actions for `splash-update`, `splash-devices`, `splash-disks` and `splash-users`
 - the service that puts the accounts back at boot
+- the service that moves partitions at boot
 - the udev rule and the service that keep devices off
 - rules that let administrators at the computer update, switch devices,
   set the time and rename it without a password
@@ -323,6 +346,14 @@ a disk image it makes itself, so it needs no password:
 ```sh
 cargo test --offline --test disks_live --no-run
 target/debug/.../disks_live-... --ignored --nocapture --test-threads=1
+```
+
+`tests/vm/partitions.py` moves partitions in a virtual machine of the whole
+system (`tests/e2e/image.py` of SplashShell makes the image): live, at a
+restart, and with the power cut while /var is copied:
+
+```sh
+QEMU=qemu-system-x86_64 tests/vm/partitions.py IMAGEDIR WORKDIR live   # or start, cut, halfway, udisks
 ```
 
 The GUI tests drive every panel against scripted system tools; `-- devices
