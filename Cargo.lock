@@ -879,7 +879,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "splash-account"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#9317926e67bd35cda59a04054c1a6b829e0f9b2d"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#cb6ee7d208605a1adb5f702fa70212ffcd8f17a8"
 dependencies = [
  "argon2",
  "base64",
@@ -899,7 +899,7 @@ dependencies = [
 [[package]]
 name = "splash-dav"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#9317926e67bd35cda59a04054c1a6b829e0f9b2d"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#cb6ee7d208605a1adb5f702fa70212ffcd8f17a8"
 dependencies = [
  "glib",
  "roxmltree",
@@ -911,7 +911,7 @@ dependencies = [
 [[package]]
 name = "splash-net"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#9317926e67bd35cda59a04054c1a6b829e0f9b2d"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#cb6ee7d208605a1adb5f702fa70212ffcd8f17a8"
 dependencies = [
  "async-channel",
  "glib",
@@ -921,7 +921,7 @@ dependencies = [
 [[package]]
 name = "splash-remote"
 version = "0.1.0"
-source = "git+https://github.com/MVDW-SplashOS/SplashKit#9317926e67bd35cda59a04054c1a6b829e0f9b2d"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#cb6ee7d208605a1adb5f702fa70212ffcd8f17a8"
 dependencies = [
  "glib",
  "gtk4",
