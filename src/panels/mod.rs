@@ -14,6 +14,7 @@ pub mod defaults;
 pub mod devices;
 pub mod disks;
 pub mod extra;
+pub mod finding;
 pub mod fingers;
 pub mod keyboard;
 pub mod keys;
@@ -78,7 +79,7 @@ pub fn category(id: &str) -> &'static str {
         "network" | "bluetooth" => "Connections",
         "displays" | "sound" | "mouse" | "keyboard" | "power" | "disks" | "devices" => "Hardware",
         "appearance" | "desktop" | "notifications" | "accessibility" => "Personalization",
-        "accounts" | "privacy" => "Accounts & Privacy",
+        "accounts" | "privacy" | "search" => "Accounts & Privacy",
         _ if id.starts_with(APP_PREFIX) => "Apps",
         _ => "System",
     }
@@ -132,6 +133,11 @@ pub fn all(cfg: &Rc<Config>, window: &adw::ApplicationWindow) -> Vec<Panel> {
     if let Some(desktop) = apps::desktop(cfg) {
         let after = all.iter().position(|p| p.id == "appearance").map_or(all.len(), |i| i + 1);
         all.insert(after, declared("desktop".into(), desktop));
+    }
+    if splash_search_client::installed() {
+        let finding = finding::Finding::new(cfg);
+        let after = all.iter().position(|p| p.id == "privacy").map_or(all.len(), |i| i + 1);
+        all.insert(after, panel("search", "Search", "system-search-symbolic", finding.page.clone(), finding, finding::Finding::refresh));
     }
     // then the apps
     all.extend(apps::all(cfg).into_iter().map(|a| declared(format!("{APP_PREFIX}{}", a.app.id), a)));

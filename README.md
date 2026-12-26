@@ -22,6 +22,7 @@ desktop, so it doesn't use GNOME Settings.
 | Date & Time | `timedatectl` |
 | System Update | the update server, `splash-update` |
 | Accounts | who can log in and automatic login, `splash-users` (below); online accounts, a row for each account at a company: YouTube for Media (Surf shows Google's sign-in page) files, through `rclone`, and calendars, which SplashCalendar syncs (Apple and Nextcloud both ways; Google and Microsoft by an address, only to read: they let only registered apps do more); password managers, connected for Passwords (`splash-passwords`) |
+| Search | whether files are found by what is in them, by what pictures and videos show, and in which folders ([SplashSearch](https://github.com/MVDW-SplashOS/SplashSearch)) |
 | Privacy | problem reporting ([SplashReport](https://github.com/MVDW-SplashOS/SplashReport)) |
 | Registry | only with Advanced Settings on: every setting in a tree, through [`registry`](https://github.com/MVDW-SplashOS/registry) |
 | About | `hostnamectl`, `/proc` |

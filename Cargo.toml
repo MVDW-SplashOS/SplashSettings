@@ -54,6 +54,7 @@ serde_json = "1"
 splash-remote = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
 splash-dav = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
 splash-account = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
+splash-search-client = { git = "https://github.com/MVDW-SplashOS/SplashSearch" }
 libc = "0.2"
 
 [profile.release]

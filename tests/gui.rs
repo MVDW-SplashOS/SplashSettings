@@ -3061,6 +3061,71 @@ fn keyboard(app: &adw::Application) {
     settle();
 }
 
+/// Which files are searched.
+fn finding(app: &adw::Application) {
+    use splash_search_client::{home, Settings};
+    use splash_settings::panels::finding::{Finding, List};
+    let w = world("finding");
+    let win = open(app, &w, "search");
+    let p = win.panel("search").get::<Finding>();
+    let restarts = || w.slow.calls.borrow().iter().filter(|c| *c == "systemctl --user restart splash-search.service").count();
+    // as it is without any settings; looking changes nothing
+    assert!(p.on.is_active() && p.see.is_active() && !p.kept.is_visible());
+    assert_eq!((titles(&p.searched.rows.borrow()), titles(&p.left_out.rows.borrow())), (vec!["Home".to_string()], vec![]));
+    assert!(restarts() == 0 && Settings::load() == Settings::default());
+    // no pictures
+    p.see.set_active(false);
+    assert!(!Settings::load().see && Settings::load().on);
+    // folders: added, moved to the other list, removed
+    p.add(List::Searched, "/mnt/disk/Photos & <Films>".into());
+    p.add(List::LeftOut, home().join("Private"));
+    settle();
+    picture("finding");
+    assert_eq!((titles(&p.searched.rows.borrow()), titles(&p.left_out.rows.borrow())), (vec!["Home".to_string(), "Photos & <Films>".into()], vec!["Private".to_string()]));
+    p.add(List::Searched, home().join("Private"));
+    assert_eq!(Settings::load().without, Vec::<PathBuf>::new());
+    p.add(List::LeftOut, home().join("Private"));
+    let bin = |row: &adw::ActionRow| {
+        fn go(w: &gtk::Widget) -> Option<gtk::Button> {
+            let mut c = w.first_child();
+            while let Some(x) = c {
+                if let Some(b) = x.clone().downcast::<gtk::Button>().ok().or_else(|| go(&x)) {
+                    return Some(b);
+                }
+                c = x.next_sibling();
+            }
+            None
+        }
+        go(row.upcast_ref()).unwrap()
+    };
+    let home_row = p.searched.rows.borrow()[0].clone();
+    bin(&home_row).emit_clicked();
+    let s = Settings::load();
+    assert_eq!((s.folders, s.without), (vec![PathBuf::from("/mnt/disk/Photos & <Films>")], vec![home().join("Private")]));
+    let last = p.searched.rows.borrow()[0].clone();
+    bin(&last).emit_clicked();
+    assert!(Settings::load().folders.is_empty() && p.searched.group.description().unwrap().contains("add one"));
+    // off: the rest is for later, and what is known can be deleted
+    p.on.set_active(false);
+    assert!(!Settings::load().on && !p.see.is_sensitive() && !p.searched.group.is_sensitive() && p.kept.is_visible());
+    assert!(!splash_search_client::available());
+    settle();
+    picture("finding-off");
+    // each change starts the service again
+    assert_eq!(restarts(), 8);
+    w.slow.on("splash-search --forget", Out::ok(""));
+    p.forget.emit_clicked();
+    spin("deleted", || w.slow.ran("splash-search --forget") && p.forget.is_sensitive());
+    // found by other words, and on again
+    win.search_bar.set_search_mode(true);
+    win.search.set_text("indexing");
+    spin("the page", || win.results.row_at_index(0).is_some_and(|r| first_label(&r) == "Search"));
+    p.on.set_active(true);
+    assert!(Settings::load().on && !p.kept.is_visible());
+    win.window.close();
+    settle();
+}
+
 fn search(app: &adw::Application) {
     let w = world("search");
     let win = open(app, &w, "network");
@@ -3405,6 +3470,8 @@ fn main() {
     std::env::set_var("XDG_DATA_HOME", xdg.path("data"));
     std::env::set_var("XDG_STATE_HOME", xdg.path("state"));
     std::env::set_var("XDG_CONFIG_HOME", xdg.path("config"));
+    // (a program that is there; it is never run)
+    std::env::set_var("SPLASH_SEARCH", "/bin/true");
     std::env::set_var("GDK_BACKEND", "x11");
     gtk::init().expect("the GUI tests need a display: run them under xvfb-run -a");
     adw::init().unwrap();
@@ -3415,7 +3482,7 @@ fn main() {
     app.connect_activate(move |app| {
         let hold = app.hold();
         type Scenario = fn(&adw::Application);
-        let scenarios: [(&str, Scenario); 40] = [
+        let scenarios: [(&str, Scenario); 41] = [
             ("network", network),
             ("bluetooth", bluetooth),
             ("sound", sound),
@@ -3450,6 +3517,7 @@ fn main() {
             ("mouse", mouse),
             ("keyboard", keyboard),
             ("search", search),
+            ("searching files", finding),
             ("notifications", notifications),
             ("power", power),
             ("registry", registry),

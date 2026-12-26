@@ -931,6 +931,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "splash-search-client"
+version = "0.1.0"
+source = "git+https://github.com/MVDW-SplashOS/SplashSearch#72ab0075ecc9949dae9c485212606572f126ecd5"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "splash-settings"
 version = "0.1.0"
 dependencies = [
@@ -941,6 +950,7 @@ dependencies = [
  "splash-account",
  "splash-dav",
  "splash-remote",
+ "splash-search-client",
 ]
 
 [[package]]
