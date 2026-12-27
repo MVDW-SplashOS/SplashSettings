@@ -21,7 +21,7 @@ fn keywords(id: &str) -> &'static str {
         "displays" => "monitor screen resolution refresh rate scale orientation rotate primary mirror arrangement size",
         "sound" => "audio volume speakers headphones microphone mute output input",
         "mouse" => "pointer cursor speed acceleration scrolling touchpad trackpad tap click left-handed",
-        "keyboard" => "layout language input typing keys shortcuts hotkeys repeat compose accents",
+        "keyboard" => "layout language input typing keys shortcuts hotkeys repeat compose accents copy paste cut super command control",
         "appearance" => "wallpaper background picture theme dark light style accent color animations effects transparency blur",
         "power" => "battery sleep suspend screen blank turn off button percentage saving energy",
         "notifications" => "do not disturb banners alerts apps",

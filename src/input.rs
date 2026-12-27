@@ -238,7 +238,15 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 6] = [
             ("command/always_binding_record", "Record the Screen"),
         ],
     ),
-    ("Typing", &[("input/xkb_options", "Switch Keyboard Layout")]),
+    (
+        "Typing",
+        &[
+            ("splash-windows/copy", "Copy"),
+            ("splash-windows/cut", "Cut"),
+            ("splash-windows/paste", "Paste"),
+            ("input/xkb_options", "Switch Keyboard Layout"),
+        ],
+    ),
 ];
 
 fn key(name: &str) -> Option<String> {

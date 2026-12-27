@@ -3,6 +3,7 @@
 //! (crate::input).
 
 use super::mouse::slider;
+use crate::appsettings;
 use crate::gui::{self, Config};
 use crate::input::{self, Source, Values, Writer, KEYBOARD, MAX_LAYOUTS, SOURCES};
 use adw::prelude::*;
@@ -10,6 +11,9 @@ use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
+/// Followed by SplashShell (its src/copykeys.rs), in its own settings.
+const COPY_PASTE: &str = "copy-paste-keys";
+const COPY_KEYS: [(&str, &str); 2] = [("super", "Super+C and Super+V"), ("ctrl", "Ctrl+C and Ctrl+V")];
 const LOGIN_CONF: &str = "/etc/X11/xorg.conf.d/00-keyboard.conf";
 const ALTERNATE: [(&str, &str); 6] =
     [("", "Layout Default"), ("lv3:ralt_switch", "Right Alt"), ("lv3:lalt_switch", "Left Alt"), ("lv3:rwin_switch", "Right Super"), ("lv3:menu_switch", "Menu"), ("lv3:switch", "Right Ctrl")];
@@ -31,6 +35,7 @@ pub struct Keyboard {
     pub repeat: adw::SwitchRow,
     pub speed: gtk::Scale,
     pub delay: gtk::Scale,
+    pub copy: adw::ComboRow,
     pub shortcuts: adw::ActionRow,
     pub sources: RefCell<Vec<Source>>,
     xkb: RefCell<Vec<String>>,
@@ -88,6 +93,8 @@ impl Keyboard {
         let keys = gui::group("", "");
         let shortcuts = adw::ActionRow::builder().title("Keyboard Shortcuts").activatable(true).build();
         shortcuts.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        let copy = combo("Copy and Paste", "", &COPY_KEYS);
+        keys.add(&copy);
         keys.add(&shortcuts);
 
         for g in [&group, &login_group, &special, &typing, &keys] {
@@ -109,6 +116,7 @@ impl Keyboard {
             repeat,
             speed,
             delay,
+            copy,
             shortcuts,
             sources: RefCell::default(),
             xkb: RefCell::default(),
@@ -143,6 +151,15 @@ impl Keyboard {
         k.alternate.connect_selected_notify(move |_| f());
         let f = on(|k| k.option("compose:", COMPOSE[k.compose.selected() as usize % COMPOSE.len()].0));
         k.compose.connect_selected_notify(move |_| f());
+        let f = on(|k| {
+            let value = COPY_KEYS[k.copy.selected() as usize % COPY_KEYS.len()].0;
+            if let Err(e) = appsettings::write_value(&k.shell_settings(), COPY_PASTE, value.into()) {
+                eprintln!("splash-settings: {COPY_PASTE}: {e}");
+                gui::toast(&k.page, "The setting could not be changed");
+            }
+            k.explain_copy();
+        });
+        k.copy.connect_selected_notify(move |_| f());
         k
     }
 
@@ -150,6 +167,14 @@ impl Keyboard {
         if !self.writer.set(schema, key, &value) {
             gui::toast(&self.page, "The setting could not be changed");
         }
+    }
+
+    fn shell_settings(&self) -> std::path::PathBuf {
+        appsettings::values_path("com.splashos.Shell", None, &appsettings::Dirs::from_sys(&*self.cfg.sys))
+    }
+
+    fn explain_copy(&self) {
+        self.copy.set_subtitle(if self.copy.selected() == 0 { "Super+X cuts. The Ctrl keys of apps work too." } else { "With Shift in a terminal" });
     }
 
     fn option(&self, kind: &str, option: &str) {
@@ -387,6 +412,9 @@ impl Keyboard {
         let at = |all: &[(&str, &str)]| all.iter().position(|a| xkb.iter().any(|o| o == a.0)).unwrap_or(0) as u32;
         self.alternate.set_selected(at(&ALTERNATE));
         self.compose.set_selected(at(&COMPOSE));
+        let copy = appsettings::read_values(&self.shell_settings());
+        self.copy.set_selected(COPY_KEYS.iter().position(|c| copy.get(COPY_PASTE).and_then(|v| v.as_str()) == Some(c.0)).unwrap_or(0) as u32);
+        self.explain_copy();
         self.repeat.set_active(keys.flag("repeat", true));
         self.speed.set_value(1000.0 / f64::from(keys.number("repeat-interval", 25).max(1)));
         self.delay.set_value(f64::from(keys.number("delay", 400)));

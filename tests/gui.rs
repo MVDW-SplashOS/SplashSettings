@@ -3055,6 +3055,18 @@ fn keyboard(app: &adw::Application) {
     assert!(w.sys.ran(&format!("gsettings set {s} xkb-options ['caps:none', 'compose:ralt']")));
     p.repeat.set_active(false);
     assert!(w.sys.ran(&format!("gsettings set {k} repeat false")) && !p.speed.is_sensitive());
+    // copy and paste: the shell follows its settings, the rest of which stays
+    let file = w.tmp.path("home/.config/splashos/settings/com.splashos.Shell.json");
+    assert!(p.copy.selected() == 0 && !file.exists(), "showing changes nothing");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, r#"{"window-gap": 4}"#).unwrap();
+    p.copy.set_selected(1);
+    let values: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(values, serde_json::json!({ "window-gap": 4, "copy-paste-keys": "ctrl" }));
+    std::fs::write(&file, r#"{"copy-paste-keys": "super"}"#).unwrap();
+    (win.panel("keyboard").refresh)();
+    assert_eq!(p.copy.selected(), 0);
+    picture("keyboard");
     p.shortcuts.emit_by_name::<()>("activated", &[]);
     settle();
     win.window.close();
