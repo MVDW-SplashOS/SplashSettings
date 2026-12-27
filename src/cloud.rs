@@ -51,10 +51,15 @@ pub enum Part {
     Apps,
     /// synced by Notes itself
     Notes,
+    /// not synced, but straight from one computer to the other, by splash-link
+    Files,
+    Clipboard,
+    Notifications,
 }
 
 impl Part {
     pub const ALL: [Part; 4] = [Part::Linked, Part::Settings, Part::Apps, Part::Notes];
+    pub const LINK: [Part; 3] = [Part::Files, Part::Clipboard, Part::Notifications];
 
     fn key(self) -> &'static str {
         match self {
@@ -62,6 +67,10 @@ impl Part {
             Part::Settings => "settings",
             Part::Apps => "apps",
             Part::Notes => "notes",
+            // SplashLink reads them by these names
+            Part::Files => "link-files",
+            Part::Clipboard => "link-clipboard",
+            Part::Notifications => "link-notifications",
         }
     }
 }

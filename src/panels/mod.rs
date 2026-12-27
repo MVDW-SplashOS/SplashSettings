@@ -4,6 +4,7 @@ pub mod about;
 pub mod accessibility;
 pub mod accounts;
 pub mod calendars;
+pub mod computers;
 pub mod users;
 pub mod apps;
 pub mod appearance;

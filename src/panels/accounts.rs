@@ -17,6 +17,7 @@ use crate::cloud::{Cloud, Here, Part};
 use crate::gui::{self, ago, next, Config};
 use crate::online::{self, Account, Calendars, Company, YouTube, COMPANIES};
 use crate::panels::calendars;
+use crate::panels::computers::Computers;
 use crate::panels::fingers::Prints;
 use crate::panels::passwords::Managers;
 use crate::panels::users::People;
@@ -82,6 +83,8 @@ pub struct Splash {
     /// somebody just signed in: their apps are offered after the first sync
     new: Cell<bool>,
     pub offer: RefCell<Option<Offer>>,
+    /// none without splash-link
+    pub computers: Option<Rc<Computers>>,
 }
 
 /// "Reinstall your apps?"
@@ -140,6 +143,10 @@ impl Splash {
         let manage = gui::group("", "");
         let more = next("Sync, Devices and Security", "What is the same on your devices, and where you are signed in");
         manage.add(&more);
+        let computers = cfg.sys.which("splash-link").then(|| Computers::new(&cloud));
+        if let Some(c) = &computers {
+            manage.add(&c.open);
+        }
 
         let sync = gui::group("Sync", "Encrypted on this device. Nobody else can read it, not even the server.");
         let parts: Vec<_> = Part::ALL.into_iter().map(|p| {
@@ -148,6 +155,7 @@ impl Splash {
                 Part::Settings => ("Settings", "Style, accent color, clock, accessibility and scrolling"),
                 Part::Apps => ("Apps", "Your account remembers them, and your other devices can send new ones"),
                 Part::Notes => ("Notes", "Your sticky notes, with their lists, pictures and drawings"),
+                Part::Files | Part::Clipboard | Part::Notifications => unreachable!("they are not synced"),
             };
             let row = adw::SwitchRow::builder().title(title).subtitle(about).active(cloud.syncs(p)).build();
             let (cloud, me) = (cloud.clone(), me.clone());
@@ -178,7 +186,7 @@ impl Splash {
         page.add(&account.safety);
         let dialog = adw::PreferencesDialog::builder().title("SplashOS Account").content_height(620).build();
         dialog.add(&page);
-        Some(Splash { cloud, account, manage, more, dialog, parts, now, sync: button, mine, new: Cell::new(false), offer: RefCell::default() })
+        Some(Splash { cloud, account, manage, more, dialog, parts, now, sync: button, mine, new: Cell::new(false), offer: RefCell::default(), computers })
     }
 
     fn refresh(&self, busy: bool) {
@@ -274,6 +282,9 @@ impl Accounts {
             self.sync();
         } else {
             s.dialog.force_close();
+            if let Some(c) = &s.computers {
+                c.dialog.force_close();
+            }
         }
         self.refresh();
     }

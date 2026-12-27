@@ -2359,6 +2359,43 @@ fn people(app: &adw::Application) {
     win.window.close();
 }
 
+/// The other computers of the account, as splash-link has them.
+fn connected_computers(w: &World, s: &splash_settings::panels::accounts::Splash, shot: &dyn Fn(&str)) {
+    use splash_link_client::{Computer, How, Stage, State, Transfer};
+    let _ = w;
+    let c = s.computers.as_ref().expect("splash-link is there");
+    c.open.emit_by_name::<()>("activated", &[]);
+    spin("the computers", || c.dialog.is_mapped());
+    settle();
+    // no service: nobody
+    assert!(c.rows.borrow().is_empty());
+    let one = |id, name: &str, how| Computer { id, name: name.into(), how };
+    let t = |id: &str, sending, stage| Transfer { id: id.into(), computer: "Desktop".into(), sending, title: "holiday <1>.mp4".into(), stage, done: 30_000_000, total: 100_000_000 };
+    let mut now = State { on: true, computers: vec![one(1, "Desktop & Co", How::Near), one(2, "Laptop", How::Away)], transfers: vec![t("a", true, Stage::Moving), t("b", false, Stage::Done)] };
+    c.show(&now);
+    settle();
+    let says = |i: usize| c.rows.borrow()[i].1.subtitle().unwrap().to_string();
+    assert_eq!((c.rows.borrow().len(), says(0).as_str(), says(1).as_str()), (2, "Connected on this network", "Not connected"));
+    assert_eq!(c.rows.borrow()[0].1.title(), "Desktop & Co");
+    assert_eq!(c.moving.borrow().iter().map(|m| (m.row.subtitle().unwrap().to_string(), m.stop.is_visible())).collect::<Vec<_>>(), [("To Desktop, 30.0\u{a0}MB of 100.0\u{a0}MB".to_string(), true), ("From Desktop, in Downloads".to_string(), false)]);
+    shot("computers");
+    // the rows stay when only their state changes
+    let row = c.rows.borrow()[1].1.clone();
+    now.computers[1].how = How::Direct;
+    now.transfers.clear();
+    c.show(&now);
+    assert!(c.rows.borrow()[1].1 == row && says(1) == "Connected directly over the internet" && c.moving.borrow().is_empty());
+    for (p, row) in &c.parts {
+        assert!(row.is_active());
+        row.set_active(false);
+        assert!(!s.cloud.syncs(*p));
+        row.set_active(true);
+        assert!(s.cloud.syncs(*p));
+    }
+    c.dialog.force_close();
+    settle();
+}
+
 /// The SplashOS account: hidden without a server, and what a sign-in does.
 /// With SPLASH_CLOUD (see tests/cloud.rs) on a real one, else without a connection.
 fn splash_account(app: &adw::Application) {
@@ -2372,6 +2409,7 @@ fn splash_account(app: &adw::Application) {
     let w = world("splash-account");
     let real = std::env::var("SPLASH_CLOUD").ok();
     w.sys.set_env("SPLASH_ACCOUNT_SERVER", real.as_deref().unwrap_or("http://127.0.0.1:1"));
+    w.sys.command("splash-link");
     w.slow.on("splash-accounts --sync", Out::ok(""));
     let win = open(app, &w, "accounts");
     let a = win.panel("accounts").get::<Accounts>();
@@ -2415,6 +2453,7 @@ fn splash_account(app: &adw::Application) {
     let s = a.splash.as_ref().unwrap();
     assert!(s.manage.is_visible());
     shot("in");
+    connected_computers(&w, s, &shot);
     s.more.emit_by_name::<()>("activated", &[]);
     spin("the dialog", || s.dialog.is_mapped());
     assert_eq!(s.now.subtitle().as_deref(), Some("Not yet"));

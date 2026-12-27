@@ -909,6 +909,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "splash-link-client"
+version = "0.1.0"
+source = "git+https://github.com/MVDW-SplashOS/SplashLink#f615e69cc4b865efcb89e0da2b4ab0cbff5ec542"
+dependencies = [
+ "gio",
+ "glib",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "splash-net"
 version = "0.1.0"
 source = "git+https://github.com/MVDW-SplashOS/SplashKit#cb6ee7d208605a1adb5f702fa70212ffcd8f17a8"
@@ -949,6 +960,7 @@ dependencies = [
  "serde_json",
  "splash-account",
  "splash-dav",
+ "splash-link-client",
  "splash-remote",
  "splash-search-client",
 ]

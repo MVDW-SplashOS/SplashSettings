@@ -94,6 +94,13 @@ whichever program changed it (`splash-keep-save.path`, and once more when the
 system stops), and puts it back early in the boot (`splash-keep.service`).
 What is the same as the image's is not kept, so a newer image can change it.
 
+## Connected computers
+
+Accounts › Connected Computers: the other computers of the account, whether
+they are connected, files on their way, and what is shared. The work is done by
+[SplashLink](https://github.com/MVDW-SplashOS/SplashLink), which also reads the
+switches (`link-…` in `sync-options.json`). Without it the row is not there.
+
 ## SplashOS account
 
 One account for all devices of somebody, and the website. SplashOS works without
